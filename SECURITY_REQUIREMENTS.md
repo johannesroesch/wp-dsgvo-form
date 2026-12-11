@@ -493,6 +493,19 @@ Die folgenden verbleibenden Toolchain-Advisories erhalten eine **nur für diesen
 
 **CI-/Gate-Entscheidung:** `.github/workflows/ci.yml` und `security-audit.yml` führen derzeit `npm audit --omit=dev --audit-level=moderate` aus; dadurch werden diese Dev-Toolchain-Restbefunde nicht voll geprüft. `.github/workflows/dependency-review.yml` behält `fail-on-severity: moderate`. Keine globale Schwellenwertsenkung und kein pauschales `ignore`. Für genau diesen Snapshot erteilt der Security-Review eine eng begrenzte Entscheidung: falls Dependency Review ausschließlich die oben genannten GHSA-IDs für die dokumentierten, nicht ausgeführten Pfade blockiert, darf eine gezielte GHSA-Allowlist für diese IDs verwendet werden; `fail-on-severity: moderate` bleibt bestehen, und es werden weder Paketnamen noch Severity-Klassen pauschal ignoriert. Jeder neue SVG-Eingabepfad, Markdownlint-/npm-packlist-Aufruf, Analyzer-Aktivierung, geänderte Paket-/Lockfile-SHA oder geändertes CI-Kommando hebt die jeweilige Ausnahme und Allowlist-Freigabe auf und verlangt ein neues Full-Audit vor Release.
 
+#### 11.6.2 PR5 Follow-up: einheitliche Webpack-Auflösung (2026-12-11)
+
+Der danach geprüfte Webpack-Fix ist ein eigener, unveränderlicher Folgesnapshot und ersetzt die Snapshotbindung aus 11.6.1 für die aktualisierte Manifest-/Lockfile-Kombination:
+
+| Artefakt | SHA-256 |
+|----------|---------|
+| `package.json` | `48b1dcd2dd28634c66e4a4d2d6de0750375b9ee46d03f5447d165ba14801a4ce` |
+| `package-lock.json` | `d2d8158d341bd1b748ebf30320a82f796f291e8fe923cc48efdd04e53fdb10d1` |
+| Full-audit-JSON | `ab2f215b3c610c7dca04771d1d863681d618273f012ed7f52ca7fcfb1eb00e73` |
+| Production-audit-JSON | `edac212d18c3f1088d30c92b48c778ff05a13774d1a5422883abb6c7b4301a7d` |
+
+Der Root-Override `webpack: ^5.113.0` löst den Webpack-5-Pfad im Lockfile auf eine gemeinsame `webpack@5.113.0`-Instanz auf. `npm explain webpack` zeigt die `@wordpress/scripts@37.3.0`-Abhängigkeit (`^5.111.0`) sowie die kompatiblen Loader-/Plugin-Peerbereiche an dieser Instanz; es verbleibt kein separater `@wordpress/scripts/node_modules/webpack`-Pfad mit älterer Version. Der Full-Audit blieb bei 16 Einträgen (13 moderate, 3 low, 0 high/critical; Exit 1); der Production-Audit ergab 0 Findings (Exit 0). Es wurden dadurch keine zuvor dokumentierten Advisory-Pfade hinzugefügt oder als „Full-Audit sauber“ umklassifiziert. Die Scope-Ausnahmen aus 11.6.1 gelten für diesen Folgesnapshot weiter, solange Manifest-/Lockfile-SHA, Root-Kommandos und die dort genannten Nicht-Erreichbarkeitsbedingungen unverändert bleiben. Eine abweichende Package-/Lockfile-SHA erfordert einen neuen Audit-Snapshot.
+
 ---
 
 ## Checkliste für Code-Reviews
@@ -530,3 +543,4 @@ Jeder Pull Request MUSS gegen folgende Punkte geprüft werden:
 | 1.5.4 | 2026-04-17 | Validierungsreihenfolge (SEC-VAL-12): Consent vor CAPTCHA prüfen, damit bei fehlender Einwilligung kein externer Service kontaktiert wird. Abstimmung mit DPO (CONSENT-07). |
 | 1.6 | 2026-04-17 | **Envelope Encryption:** Sektion 2 überarbeitet — dreistufige Schlüsselhierarchie (KEK → Form-DEK → File-DEK) dokumentiert. Neue Requirements SEC-ENC-16 bis 19 (DEK-Lifecycle). SEC-ENC-02/03/05/07/10/12/15 an Envelope-Architektur angepasst. Packing-Formate (3 Varianten) spezifiziert. Re-Encryption-Prozess vereinfacht (nur Re-Wrapping der DEKs nötig). |
 | 1.7 | 2026-12-11 | PR5 Node-Toolchain-Advisories mit unveränderlichem Manifest-/Lock-/Audit-Snapshot, exakten Ausführungspfaden und begrenzten Scope-Ausnahmen dokumentiert. Kein Full-Audit-0 behauptet; Revalidierungstrigger festgehalten. |
+| 1.8 | 2026-12-11 | PR5 Webpack-Follow-up mit neuem Manifest-/Lock-/Audit-Snapshot ergänzt; einheitlicher Webpack-5.113.0-Pfad geprüft, Audit-Scope und Gating unverändert. |

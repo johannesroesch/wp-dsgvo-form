@@ -25,6 +25,7 @@
         "markdown-it": "^14.2.0",
         "@babel/runtime": "^7.26.10",
         "@opentelemetry/core": "^2.8.0",
+        "webpack": "^5.113.0",
         "webpack-dev-server": "^6.2.1",
         "test-exclude": "^8.0.0",
         "@eslint/config-array": {
