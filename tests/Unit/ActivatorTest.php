@@ -74,6 +74,58 @@ class ActivatorTest extends TestCase {
 	}
 
 	/**
+	 * Expects the safely escaped SHOW TABLES LIKE check.
+	 *
+	 * @param object     $wpdb       Database mock.
+	 * @param int|false  $query_result Result from the SHOW TABLES query.
+	 * @param string|null $found_table Table name returned by get_var when present.
+	 */
+	private function expect_submission_table_lookup( object $wpdb, $query_result, ?string $found_table = null ): void {
+		$escaped_table = 'wp\\_dsgvo\\_submissions';
+		$wpdb->shouldReceive( 'esc_like' )
+			->once()
+			->with( 'wp_dsgvo_submissions' )
+			->andReturn( $escaped_table );
+		$wpdb->shouldReceive( 'prepare' )
+			->once()
+			->with( 'SHOW TABLES LIKE %s', $escaped_table )
+			->andReturn( 'PREPARED SHOW TABLES' );
+		$wpdb->shouldReceive( 'suppress_errors' )->once()->withNoArgs()->andReturn( true );
+		$wpdb->shouldReceive( 'query' )->once()->with( 'PREPARED SHOW TABLES' )->andReturn( $query_result );
+		$wpdb->shouldReceive( 'suppress_errors' )->once()->with( true )->andReturn( false );
+
+		if ( false !== $query_result && 0 !== $query_result ) {
+			$wpdb->shouldReceive( 'get_var' )->once()->withNoArgs()->andReturn( $found_table );
+		}
+	}
+
+	/**
+	 * Captures PHP error_log output in an isolated temporary file.
+	 *
+	 * @param callable():void $callback Operation that may log a diagnostic.
+	 * @return string Captured log contents.
+	 */
+	private function capture_error_log( callable $callback ): string {
+		$log_file = tempnam( sys_get_temp_dir(), 'wpdsgvo-test-log-' );
+		if ( false === $log_file ) {
+			$this->fail( 'Could not create a temporary error-log file.' );
+			return '';
+		}
+
+		$previous_error_log = ini_get( 'error_log' );
+		ini_set( 'error_log', $log_file );
+		try {
+			$callback();
+			return (string) file_get_contents( $log_file );
+		} finally {
+			if ( false !== $previous_error_log ) {
+				ini_set( 'error_log', $previous_error_log );
+			}
+			unlink( $log_file );
+		}
+	}
+
+	/**
 	 * @test
 	 */
 	public function test_activate_creates_six_database_tables(): void {
@@ -316,6 +368,7 @@ class ActivatorTest extends TestCase {
 		$wpdb->prefix     = 'wp_';
 		$wpdb->last_error = '';
 		$GLOBALS['wpdb']  = $wpdb;
+		$this->expect_submission_table_lookup( $wpdb, 1, 'wp_dsgvo_submissions' );
 
 		Functions\expect( 'get_option' )
 			->once()
@@ -354,6 +407,7 @@ class ActivatorTest extends TestCase {
 		$wpdb->prefix     = 'wp_';
 		$wpdb->last_error = '';
 		$GLOBALS['wpdb']  = $wpdb;
+		$this->expect_submission_table_lookup( $wpdb, 1, 'wp_dsgvo_submissions' );
 
 		Functions\expect( 'get_option' )
 			->once()
@@ -387,6 +441,7 @@ class ActivatorTest extends TestCase {
 		$wpdb            = Mockery::mock( 'wpdb' );
 		$wpdb->prefix    = 'wp_';
 		$GLOBALS['wpdb'] = $wpdb;
+		$this->expect_submission_table_lookup( $wpdb, 1, 'wp_dsgvo_submissions' );
 
 		Functions\expect( 'get_option' )
 			->once()
@@ -396,7 +451,6 @@ class ActivatorTest extends TestCase {
 			->once()
 			->with( 'SHOW COLUMNS FROM `wp_dsgvo_submissions`', ARRAY_A )
 			->andReturn( $result );
-		$wpdb->shouldNotReceive( 'query' );
 		Functions\expect( 'update_option' )->never();
 
 		Activator::maybe_migrate_submission_processing_schema();
@@ -412,6 +466,7 @@ class ActivatorTest extends TestCase {
 		$wpdb            = Mockery::mock( 'wpdb' );
 		$wpdb->prefix    = 'wp_';
 		$GLOBALS['wpdb'] = $wpdb;
+		$this->expect_submission_table_lookup( $wpdb, 1, 'wp_dsgvo_submissions' );
 
 		Functions\expect( 'get_option' )
 			->once()
@@ -424,7 +479,7 @@ class ActivatorTest extends TestCase {
 		$wpdb->shouldReceive( 'get_results' )->twice()->andReturn( $existing_columns, $result );
 		$wpdb->shouldReceive( 'query' )
 			->once()
-			->with( Mockery::type( 'string' ) )
+			->with( Mockery::on( static fn ( string $sql ): bool => str_starts_with( $sql, 'ALTER TABLE `wp_dsgvo_submissions`' ) ) )
 			->andReturn( 0 );
 		Functions\expect( 'update_option' )->never();
 
@@ -449,6 +504,7 @@ class ActivatorTest extends TestCase {
 		$wpdb            = Mockery::mock( 'wpdb' );
 		$wpdb->prefix    = 'wp_';
 		$GLOBALS['wpdb'] = $wpdb;
+		$this->expect_submission_table_lookup( $wpdb, 1, 'wp_dsgvo_submissions' );
 
 		Functions\expect( 'get_option' )
 			->once()
@@ -459,13 +515,101 @@ class ActivatorTest extends TestCase {
 			array( 'id', 'is_restricted', 'processed_by', 'processed_at' )
 		);
 		$wpdb->shouldReceive( 'get_results' )->twice()->andReturn( $complete_columns, $complete_columns );
-		$wpdb->shouldNotReceive( 'query' );
 		Functions\expect( 'update_option' )
 			->once()
 			->with( 'wpdsgvo_processing_schema_version', '1' )
 			->andReturn( true );
 
 		Activator::maybe_migrate_submission_processing_schema();
+	}
+
+	/**
+	 * @test
+	 * A successful empty SHOW TABLES result is a quiet fresh-install no-op.
+	 */
+	public function test_missing_submission_table_skips_columns_and_guard_quietly(): void {
+		$wpdb            = Mockery::mock( 'wpdb' );
+		$wpdb->prefix    = 'wp_';
+		$GLOBALS['wpdb'] = $wpdb;
+		$this->expect_submission_table_lookup( $wpdb, 0 );
+		$wpdb->shouldNotReceive( 'get_results' );
+		Functions\expect( 'get_option' )
+			->once()
+			->with( 'wpdsgvo_processing_schema_version', '0' )
+			->andReturn( '0' );
+		Functions\expect( 'update_option' )->never();
+
+		ob_start();
+		$log = $this->capture_error_log( static function (): void {
+			Activator::maybe_migrate_submission_processing_schema();
+		} );
+		$output = ob_get_clean();
+
+		$this->assertSame( '', $output );
+		$this->assertSame( '', $log );
+	}
+
+	/**
+	 * @test
+	 * Query failure is distinguishable from a missing table, logs a safe diagnostic,
+	 * restores WPDB error suppression, and does not mutate schema or guard options.
+	 */
+	public function test_table_lookup_query_failure_logs_safe_diagnostic_and_does_not_migrate(): void {
+		$wpdb                = Mockery::mock( 'wpdb' );
+		$wpdb->prefix        = 'wp_';
+		$wpdb->last_error    = 'sensitive database detail';
+		$GLOBALS['wpdb']     = $wpdb;
+		$this->expect_submission_table_lookup( $wpdb, false );
+		$wpdb->shouldNotReceive( 'get_results' );
+		Functions\expect( 'get_option' )
+			->once()
+			->with( 'wpdsgvo_processing_schema_version', '0' )
+			->andReturn( '0' );
+		Functions\expect( 'update_option' )->never();
+		ob_start();
+		$log = $this->capture_error_log( static function (): void {
+			Activator::maybe_migrate_submission_processing_schema();
+		} );
+		$output = ob_get_clean();
+
+		$this->assertSame( '', $output );
+		$this->assertStringContainsString( '[wp-dsgvo-form] Could not check for the submissions table during schema migration.', $log );
+		$this->assertStringNotContainsString( 'sensitive database detail', $log );
+	}
+
+	/**
+	 * @test
+	 * @dataProvider nonexact_submission_table_names
+	 *
+	 * @param string|null $found_table Table name returned by the matching query.
+	 * A LIKE result with a similar but nonidentical name must not be migrated.
+	 */
+	public function test_nonexact_submission_table_name_is_not_accepted( ?string $found_table ): void {
+		$wpdb            = Mockery::mock( 'wpdb' );
+		$wpdb->prefix    = 'wp_';
+		$GLOBALS['wpdb'] = $wpdb;
+		$this->expect_submission_table_lookup( $wpdb, 1, $found_table );
+		$wpdb->shouldNotReceive( 'get_results' );
+		Functions\expect( 'get_option' )
+			->once()
+			->with( 'wpdsgvo_processing_schema_version', '0' )
+			->andReturn( '0' );
+		Functions\expect( 'update_option' )->never();
+		$log = $this->capture_error_log( static function (): void {
+			Activator::maybe_migrate_submission_processing_schema();
+		} );
+
+		$this->assertSame( '', $log );
+	}
+
+	/**
+	 * @return array<string, array{string|null}>
+	 */
+	public static function nonexact_submission_table_names(): array {
+		return array(
+			'similar table name' => array( 'wp_dsgvo_submissions_archive' ),
+			'null table name'    => array( null ),
+		);
 	}
 
 	/**

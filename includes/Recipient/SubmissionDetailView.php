@@ -44,9 +44,9 @@ class SubmissionDetailView {
 	private string $action_type    = '';
 
 	public function __construct( AccessControl $access_control, EncryptionService $encryption, AuditLogger $audit_logger ) {
-		$this->access_control = $access_control;
-		$this->encryption     = $encryption;
-		$this->audit_logger   = $audit_logger;
+		$this->access_control     = $access_control;
+		$this->encryption         = $encryption;
+		$this->audit_logger       = $audit_logger;
 		$this->processing_service = new SubmissionProcessingService( $audit_logger, $access_control );
 	}
 
@@ -326,33 +326,7 @@ class SubmissionDetailView {
 								<?php echo esc_html( $form->title ); ?>
 							</td>
 						</tr>
-						<?php if ( null !== $submission->processed_by && null !== $submission->processed_at ) : ?>
-							<tr style="border-bottom:1px solid #eee;">
-								<th style="padding:0.5rem 1rem;text-align:left;color:#555;">
-									<?php esc_html_e( 'Bearbeitet', 'wp-dsgvo-form' ); ?>
-								</th>
-								<td style="padding:0.5rem 1rem;">
-									<?php
-									$processor = get_userdata( $submission->processed_by );
-									$processor_name = $processor && '' !== $processor->display_name
-										? $processor->display_name
-										: sprintf(
-											/* translators: %d: WordPress user ID */
-											__( 'Benutzer #%d', 'wp-dsgvo-form' ),
-											$submission->processed_by
-										);
-									echo esc_html( $processor_name );
-									echo '<br>';
-									echo esc_html(
-										get_date_from_gmt(
-											$submission->processed_at,
-											get_option( 'date_format' ) . ' ' . get_option( 'time_format' )
-										)
-									);
-									?>
-								</td>
-							</tr>
-						<?php endif; ?>
+						<?php $this->render_processing_metadata( $submission ); ?>
 						<tr style="border-bottom:1px solid #eee;">
 							<th style="padding:0.5rem 1rem;text-align:left;color:#555;">
 								<?php esc_html_e( 'Eingegangen', 'wp-dsgvo-form' ); ?>
@@ -461,6 +435,44 @@ class SubmissionDetailView {
 	}
 
 	/**
+	 * Renders the processing actor and localized processing time.
+	 *
+	 * @param Submission $submission The submission.
+	 */
+	private function render_processing_metadata( Submission $submission ): void {
+		if ( null === $submission->processed_by || null === $submission->processed_at ) {
+			return;
+		}
+
+		$processor      = get_userdata( $submission->processed_by );
+		$processor_name = $processor && '' !== $processor->display_name
+			? $processor->display_name
+			: sprintf(
+				/* translators: %d: WordPress user ID */
+				__( 'Benutzer #%d', 'wp-dsgvo-form' ),
+				$submission->processed_by
+			);
+		?>
+		<tr style="border-bottom:1px solid #eee;">
+			<th style="padding:0.5rem 1rem;text-align:left;color:#555;">
+				<?php esc_html_e( 'Bearbeitet', 'wp-dsgvo-form' ); ?>
+			</th>
+			<td style="padding:0.5rem 1rem;">
+				<?php echo esc_html( $processor_name ); ?><br>
+				<?php
+				echo esc_html(
+					get_date_from_gmt(
+						$submission->processed_at,
+						get_option( 'date_format' ) . ' ' . get_option( 'time_format' )
+					)
+				);
+				?>
+			</td>
+		</tr>
+		<?php
+	}
+
+	/**
 	 * Renders DSGVO action buttons.
 	 *
 	 * - Restrict (Art. 18): Available to all recipients (data subjects can request restriction).
@@ -539,7 +551,7 @@ class SubmissionDetailView {
 		}
 
 		try {
-			$result = $this->processing_service->mark_processed( $submission_id, $user_id );
+			$result                 = $this->processing_service->mark_processed( $submission_id, $user_id );
 			$this->action_performed = true;
 			$this->action_type      = $result;
 		} catch ( \RuntimeException $error ) {

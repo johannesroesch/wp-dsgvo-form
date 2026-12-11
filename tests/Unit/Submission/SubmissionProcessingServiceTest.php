@@ -14,6 +14,7 @@ use Mockery;
 use WpDsgvoForm\Audit\AuditLogger;
 use WpDsgvoForm\Auth\AccessControl;
 use WpDsgvoForm\Models\Submission;
+use WpDsgvoForm\Submission\SubmissionProcessingException;
 use WpDsgvoForm\Submission\SubmissionProcessingService;
 use WpDsgvoForm\Tests\TestCase;
 
@@ -33,7 +34,7 @@ class SubmissionProcessingServiceTest extends TestCase {
 		$this->wpdb->prefix        = 'wp_';
 		$this->wpdb->last_error    = '';
 		$this->wpdb->shouldReceive( 'prepare' )->byDefault()->andReturnUsing(
-			static function ( string $query, ...$args ): string {
+			static function ( string $query ): string {
 				return $query;
 			}
 		);
@@ -81,20 +82,16 @@ class SubmissionProcessingServiceTest extends TestCase {
 	private function use_real_access_control( array $capabilities, bool $assigned = true ): void {
 		$this->access_control = new AccessControl();
 		Functions\when( 'user_can' )->alias(
-			static fn ( int $user_id, string $capability ): bool => in_array( $capability, $capabilities, true )
+			static fn ( int $user_id, string $capability ): bool => 9 === $user_id && in_array( $capability, $capabilities, true )
 		);
 		$this->wpdb->shouldReceive( 'get_var' )->andReturnUsing(
 			static function ( string $sql ) use ( $assigned ) {
-				if ( str_contains( $sql, 'information_schema.TABLES' ) ) {
-					return 'InnoDB';
-				}
-				if ( str_contains( $sql, 'SELECT form_id' ) ) {
-					return '7';
-				}
-				if ( str_contains( $sql, 'dsgvo_form_recipients' ) ) {
-					return $assigned ? '1' : '0';
-				}
-				return null;
+				return match ( true ) {
+					str_contains( $sql, 'information_schema.TABLES' ) => 'InnoDB',
+					str_contains( $sql, 'SELECT form_id' ) => '7',
+					str_contains( $sql, 'dsgvo_form_recipients' ) => $assigned ? '1' : '0',
+					default => null,
+				};
 			}
 		);
 	}
@@ -193,7 +190,7 @@ class SubmissionProcessingServiceTest extends TestCase {
 		$this->wpdb->shouldReceive( 'query' )->once()->with( 'START TRANSACTION' )->andReturn( 1 );
 		$this->wpdb->shouldReceive( 'query' )->once()->with( 'ROLLBACK' )->andReturn( 1 );
 
-		$this->expectException( \RuntimeException::class );
+		$this->expectException( SubmissionProcessingException::class );
 		$this->service()->mark_processed( 42, 9 );
 	}
 
@@ -218,7 +215,7 @@ class SubmissionProcessingServiceTest extends TestCase {
 	public function test_non_innodb_table_fails_closed_before_transaction( array $engines ): void {
 		$this->wpdb->shouldReceive( 'get_var' )->times( count( $engines ) )->andReturn( ...$engines );
 
-		$this->expectException( \RuntimeException::class );
+		$this->expectException( SubmissionProcessingException::class );
 		$this->service()->mark_processed( 42, 9 );
 	}
 
@@ -240,7 +237,7 @@ class SubmissionProcessingServiceTest extends TestCase {
 		$this->wpdb->shouldReceive( 'get_var' )->twice()->andReturn( 'InnoDB' );
 		$this->wpdb->shouldReceive( 'query' )->once()->with( 'START TRANSACTION' )->andReturn( false );
 
-		$this->expectException( \RuntimeException::class );
+		$this->expectException( SubmissionProcessingException::class );
 		$this->service()->mark_processed( 42, 9 );
 	}
 
@@ -253,7 +250,7 @@ class SubmissionProcessingServiceTest extends TestCase {
 		$this->wpdb->shouldReceive( 'get_row' )->once()->andReturn( null );
 		$this->wpdb->shouldReceive( 'query' )->once()->with( 'ROLLBACK' )->andReturn( 1 );
 
-		$this->expectException( \RuntimeException::class );
+		$this->expectException( SubmissionProcessingException::class );
 		$this->service()->mark_processed( 42, 9 );
 	}
 
@@ -266,7 +263,7 @@ class SubmissionProcessingServiceTest extends TestCase {
 		$this->wpdb->shouldReceive( 'query' )->once()->with( 'START TRANSACTION' )->andReturn( 1 );
 		$this->wpdb->shouldReceive( 'query' )->once()->with( 'ROLLBACK' )->andReturn( 1 );
 
-		$this->expectException( \RuntimeException::class );
+		$this->expectException( SubmissionProcessingException::class );
 		$this->service()->mark_processed( 42, 9 );
 	}
 
@@ -276,7 +273,7 @@ class SubmissionProcessingServiceTest extends TestCase {
 	public function test_access_denial_prevents_any_database_or_audit_operation(): void {
 		$this->access_control->shouldReceive( 'can_view_submission' )->once()->with( 9, 42 )->andReturn( false );
 
-		$this->expectException( \RuntimeException::class );
+		$this->expectException( SubmissionProcessingException::class );
 		$this->service()->mark_processed( 42, 9 );
 	}
 
@@ -288,7 +285,7 @@ class SubmissionProcessingServiceTest extends TestCase {
 		Functions\when( 'user_can' )->justReturn( false );
 		// The default positive object access models an admin/supervisor shortcut.
 
-		$this->expectException( \RuntimeException::class );
+		$this->expectException( SubmissionProcessingException::class );
 		$this->service()->mark_processed( 42, 9 );
 	}
 
@@ -308,7 +305,7 @@ class SubmissionProcessingServiceTest extends TestCase {
 	public function test_reader_not_assigned_to_submission_form_is_denied_before_mutation(): void {
 		$this->use_real_access_control( array( 'dsgvo_form_view_submissions' ), false );
 
-		$this->expectException( \RuntimeException::class );
+		$this->expectException( SubmissionProcessingException::class );
 		$this->service()->mark_processed( 42, 9 );
 	}
 
@@ -362,7 +359,7 @@ class SubmissionProcessingServiceTest extends TestCase {
 			->andReturn( $update_result );
 		$this->wpdb->shouldReceive( 'query' )->once()->with( 'ROLLBACK' )->andReturn( 1 );
 
-		$this->expectException( \RuntimeException::class );
+		$this->expectException( SubmissionProcessingException::class );
 		$this->service()->mark_processed( 42, 9 );
 	}
 
@@ -389,7 +386,7 @@ class SubmissionProcessingServiceTest extends TestCase {
 		$this->audit_logger->shouldReceive( 'log_without_ip' )->once()->andReturn( false );
 		$this->wpdb->shouldReceive( 'query' )->once()->with( 'ROLLBACK' )->andReturn( 1 );
 
-		$this->expectException( \RuntimeException::class );
+		$this->expectException( SubmissionProcessingException::class );
 		$this->service()->mark_processed( 42, 9 );
 	}
 
@@ -407,7 +404,7 @@ class SubmissionProcessingServiceTest extends TestCase {
 		$this->wpdb->shouldReceive( 'query' )->once()->with( 'COMMIT' )->andReturn( false );
 		$this->wpdb->shouldReceive( 'query' )->once()->with( 'ROLLBACK' )->andReturn( 1 );
 
-		$this->expectException( \RuntimeException::class );
+		$this->expectException( SubmissionProcessingException::class );
 		$this->service()->mark_processed( 42, 9 );
 	}
 }

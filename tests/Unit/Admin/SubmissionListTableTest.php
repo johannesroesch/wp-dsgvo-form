@@ -54,6 +54,7 @@ class SubmissionListTableTest extends TestCase {
 					return $text;
 				},
 				'esc_attr__' => function ( string $text, string $domain = '' ): string {
+					$this->assertSame( 'wp-dsgvo-form', $domain );
 					return $text;
 				},
 				'__'         => function ( string $text, string $domain = '' ): string {

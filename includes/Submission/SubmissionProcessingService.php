@@ -40,7 +40,7 @@ class SubmissionProcessingService {
 	 * @param int $submission_id Submission ID.
 	 * @param int $user_id       Current WordPress user ID.
 	 * @return string One of the RESULT_* constants.
-	 * @throws \RuntimeException If access, schema, transaction, or persistence checks fail.
+	 * @throws SubmissionProcessingException If access, schema, transaction, or persistence checks fail.
 	 */
 	public function mark_processed( int $submission_id, int $user_id ): string {
 		if (
@@ -49,7 +49,7 @@ class SubmissionProcessingService {
 			|| ! user_can( $user_id, 'dsgvo_form_view_submissions' )
 			|| ! $this->access_control->can_view_submission( $user_id, $submission_id )
 		) {
-			throw new \RuntimeException( 'Submission processing is not permitted.' );
+			throw new SubmissionProcessingException( 'Submission processing is not permitted.' );
 		}
 
 		global $wpdb;
@@ -60,13 +60,13 @@ class SubmissionProcessingService {
 		$this->require_innodb( $audit_table );
 
 		if ( false === $wpdb->query( 'START TRANSACTION' ) ) {
-			throw new \RuntimeException( 'Could not start submission processing transaction.' );
+			throw new SubmissionProcessingException( 'Could not start submission processing transaction.' );
 		}
 
 		try {
 			$result = $this->process_locked_submission( $submission_table, $submission_id, $user_id );
 			if ( false === $wpdb->query( 'COMMIT' ) ) {
-				throw new \RuntimeException( 'Could not commit submission processing transaction.' );
+				throw new SubmissionProcessingException( 'Could not commit submission processing transaction.' );
 			}
 
 			return $result;
@@ -77,7 +77,7 @@ class SubmissionProcessingService {
 				throw $error;
 			}
 
-			throw new \RuntimeException( 'Submission processing failed.' );
+			throw new SubmissionProcessingException( 'Submission processing failed.' );
 		}
 	}
 
@@ -116,7 +116,7 @@ class SubmissionProcessingService {
 	 */
 	private function write_processing_audit( int $user_id, int $submission_id, int $form_id, string $processed_at ): void {
 		if ( ! $this->audit_logger->log_without_ip( $user_id, 'processed', $submission_id, $form_id, $processed_at ) ) {
-			throw new \RuntimeException( 'Could not write the submission processing audit entry.' );
+			throw new SubmissionProcessingException( 'Could not write the submission processing audit entry.' );
 		}
 	}
 
@@ -139,7 +139,7 @@ class SubmissionProcessingService {
 		);
 
 		if ( '' !== $wpdb->last_error || ! is_array( $row ) ) {
-			throw new \RuntimeException( 'Submission could not be locked or was not found.' );
+			throw new SubmissionProcessingException( 'Submission could not be locked or was not found.' );
 		}
 
 		return $row;
@@ -153,13 +153,13 @@ class SubmissionProcessingService {
 	 */
 	private function assert_processable( array $row ): void {
 		if ( 1 === (int) $row['is_restricted'] ) {
-			throw new \RuntimeException( 'Restricted submissions cannot be marked processed.' );
+			throw new SubmissionProcessingException( 'Restricted submissions cannot be marked processed.' );
 		}
 
 		$has_processed_by = null !== $row['processed_by'];
 		$has_processed_at = null !== $row['processed_at'];
 		if ( $has_processed_by !== $has_processed_at || ( $has_processed_by && ( (int) $row['processed_by'] < 1 || '' === (string) $row['processed_at'] ) ) ) {
-			throw new \RuntimeException( 'Submission processing marker is inconsistent.' );
+			throw new SubmissionProcessingException( 'Submission processing marker is inconsistent.' );
 		}
 	}
 
@@ -185,7 +185,7 @@ class SubmissionProcessingService {
 		);
 
 		if ( false === $updated || 1 !== (int) $updated ) {
-			throw new \RuntimeException( 'Could not set the submission processing marker.' );
+			throw new SubmissionProcessingException( 'Could not set the submission processing marker.' );
 		}
 	}
 
@@ -207,7 +207,7 @@ class SubmissionProcessingService {
 		);
 
 		if ( '' !== $wpdb->last_error || ! is_string( $engine ) || 0 !== strcasecmp( $engine, 'InnoDB' ) ) {
-			throw new \RuntimeException( 'Submission processing requires confirmed InnoDB tables.' );
+			throw new SubmissionProcessingException( 'Submission processing requires confirmed InnoDB tables.' );
 		}
 	}
 }

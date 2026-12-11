@@ -555,7 +555,9 @@ class SubmissionDetailViewTest extends TestCase {
 		$this->assertStringContainsString( 'Bearbeitet', $output );
 		$this->assertStringContainsString( 'Ava &lt;script&gt;alert(1)&lt;/script&gt;', $output );
 		$this->assertStringNotContainsString( '<script>alert(1)</script>', $output );
-		$this->assertSame( array( '2026-12-11 09:30:00', 'd.m.Y H:i' ), $localized_timestamp );
+		$this->assertIsArray( $localized_timestamp );
+		$this->assertSame( '2026-12-11 09:30:00', $localized_timestamp[0] );
+		$this->assertSame( 'd.m.Y H:i', $localized_timestamp[1] );
 		$this->assertStringContainsString( '11.12.2026 10:30', $output );
 	}
 
@@ -682,11 +684,11 @@ class SubmissionDetailViewTest extends TestCase {
 			->andReturn( false );
 		Functions\when( 'wp_die' )->alias(
 			static function ( string $message ): void {
-				throw new \RuntimeException( $message );
+				throw new RecipientDetailViewWpDieException( $message );
 			}
 		);
 
-		$this->expectException( \RuntimeException::class );
+		$this->expectException( RecipientDetailViewWpDieException::class );
 		$this->expectExceptionMessage( 'Ungueltige Sicherheitspruefung.' );
 		$this->view->render( 1, 5 );
 	}
@@ -778,3 +780,8 @@ class SubmissionDetailViewTest extends TestCase {
 		);
 	}
 }
+
+/**
+ * Exception used to assert WordPress wp_die() behavior without terminating tests.
+ */
+final class RecipientDetailViewWpDieException extends \RuntimeException {}

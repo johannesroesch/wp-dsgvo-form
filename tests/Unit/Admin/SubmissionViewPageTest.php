@@ -273,7 +273,9 @@ class SubmissionViewPageTest extends TestCase {
 
 		$this->assertStringContainsString( 'Morgan &lt;script&gt;alert(2)&lt;/script&gt;', $output );
 		$this->assertStringNotContainsString( '<script>alert(2)</script>', $output );
-		$this->assertSame( array( '2026-12-11 09:30:00', 'd.m.Y H:i' ), $localized_timestamp );
+		$this->assertIsArray( $localized_timestamp );
+		$this->assertSame( '2026-12-11 09:30:00', $localized_timestamp[0] );
+		$this->assertSame( 'd.m.Y H:i', $localized_timestamp[1] );
 		$this->assertStringContainsString( '11.12.2026 10:30', $output );
 	}
 

@@ -33,8 +33,8 @@ class SubmissionViewPage {
 	private SubmissionProcessingService $processing_service;
 
 	public function __construct( EncryptionService $encryption, AuditLogger $audit_logger ) {
-		$this->encryption   = $encryption;
-		$this->audit_logger = $audit_logger;
+		$this->encryption         = $encryption;
+		$this->audit_logger       = $audit_logger;
 		$this->processing_service = new SubmissionProcessingService( $audit_logger );
 	}
 
@@ -248,31 +248,7 @@ class SubmissionViewPage {
 								?>
 							</td>
 						</tr>
-						<?php if ( null !== $submission->processed_by && null !== $submission->processed_at ) : ?>
-							<tr>
-								<th><?php esc_html_e( 'Bearbeitet', 'wp-dsgvo-form' ); ?></th>
-								<td>
-									<?php
-									$processor = get_userdata( $submission->processed_by );
-									$processor_name = $processor && '' !== $processor->display_name
-										? $processor->display_name
-										: sprintf(
-											/* translators: %d: WordPress user ID */
-											__( 'Benutzer #%d', 'wp-dsgvo-form' ),
-											$submission->processed_by
-										);
-									echo esc_html( $processor_name );
-									echo '<br>';
-									echo esc_html(
-										get_date_from_gmt(
-											$submission->processed_at,
-											get_option( 'date_format' ) . ' ' . get_option( 'time_format' )
-										)
-									);
-									?>
-								</td>
-							</tr>
-						<?php endif; ?>
+						<?php $this->render_processing_metadata( $submission ); ?>
 						<?php if ( $submission->expires_at ) : ?>
 							<tr>
 								<th><?php esc_html_e( 'Ablaufdatum', 'wp-dsgvo-form' ); ?></th>
@@ -352,6 +328,43 @@ class SubmissionViewPage {
 				</table>
 			</div>
 		</div>
+		<?php
+	}
+
+	/**
+	 * Renders the processing actor and localized processing time.
+	 *
+	 * @param Submission $submission The submission.
+	 * @return void
+	 */
+	private function render_processing_metadata( Submission $submission ): void {
+		if ( null === $submission->processed_by || null === $submission->processed_at ) {
+			return;
+		}
+
+		$processor      = get_userdata( $submission->processed_by );
+		$processor_name = $processor && '' !== $processor->display_name
+			? $processor->display_name
+			: sprintf(
+				/* translators: %d: WordPress user ID */
+				__( 'Benutzer #%d', 'wp-dsgvo-form' ),
+				$submission->processed_by
+			);
+		?>
+		<tr>
+			<th><?php esc_html_e( 'Bearbeitet', 'wp-dsgvo-form' ); ?></th>
+			<td>
+				<?php echo esc_html( $processor_name ); ?><br>
+				<?php
+				echo esc_html(
+					get_date_from_gmt(
+						$submission->processed_at,
+						get_option( 'date_format' ) . ' ' . get_option( 'time_format' )
+					)
+				);
+				?>
+			</td>
+		</tr>
 		<?php
 	}
 
@@ -531,7 +544,7 @@ class SubmissionViewPage {
 		check_admin_referer( 'dsgvo_submission_process_' . $submission_id );
 
 		try {
-			$result = $this->processing_service->mark_processed( $submission_id, get_current_user_id() );
+			$result  = $this->processing_service->mark_processed( $submission_id, get_current_user_id() );
 			$message = SubmissionProcessingService::RESULT_PROCESSED === $result
 				? __( 'Einsendung wurde als bearbeitet markiert.', 'wp-dsgvo-form' )
 				: __( 'Einsendung ist bereits als bearbeitet markiert.', 'wp-dsgvo-form' );

@@ -82,6 +82,50 @@ class Activator {
 
 		global $wpdb;
 		$table = $wpdb->prefix . 'dsgvo_submissions';
+		if ( ! self::submission_table_exists( $table ) ) {
+			return;
+		}
+
+		self::migrate_processing_columns( $table );
+	}
+
+	/**
+	 * Checks for the submission table without querying a possibly absent table.
+	 *
+	 * @param string $table Trusted submission table name.
+	 * @return bool Whether the exact table exists.
+	 */
+	private static function submission_table_exists( string $table ): bool {
+		global $wpdb;
+
+		$query                    = $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $table ) );
+		$previous_suppress_errors = $wpdb->suppress_errors();
+		try {
+			$result = $wpdb->query( $query );
+		} finally {
+			$wpdb->suppress_errors( $previous_suppress_errors );
+		}
+
+		if ( false === $result ) {
+			error_log( '[wp-dsgvo-form] Could not check for the submissions table during schema migration.' ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Controlled diagnostic without database details or personal data.
+			return false;
+		}
+
+		if ( 0 === $result ) {
+			return false;
+		}
+
+		return $table === $wpdb->get_var();
+	}
+
+	/**
+	 * Adds and verifies the processing marker columns before setting the guard.
+	 *
+	 * @param string $table Trusted submission table name.
+	 * @return void
+	 */
+	private static function migrate_processing_columns( string $table ): void {
+		global $wpdb;
 
 		$columns = $wpdb->get_results( "SHOW COLUMNS FROM `{$table}`", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Trusted table name from the WordPress prefix.
 		if ( ! is_array( $columns ) ) {
