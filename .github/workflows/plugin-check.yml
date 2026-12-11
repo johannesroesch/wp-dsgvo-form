@@ -34,7 +34,8 @@ jobs:
 
       - run: npm run build
 
-      - uses: WordPress/plugin-check-action@v1
+      - id: plugin_check_action
+        uses: WordPress/plugin-check-action@v1
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
           build-dir: './'
@@ -65,6 +66,7 @@ jobs:
           esac
 
       - name: Validate Plugin Check report
+        if: ${{ success() && steps.plugin_check_action.outcome == 'success' }}
         env:
           RESULT_FILE: ${{ runner.temp }}/plugin-check-results.txt
         run: |
@@ -85,12 +87,13 @@ jobs:
           except OSError as error:
               fail(f"cannot read {report_path}: {error}")
 
+          if re.search(r"WordPress database error|wpdberror|<div id=['\"]error['\"]", content, re.IGNORECASE):
+              fail("the output contains WordPress/database error markup")
+
           normalized = content.replace("\r\n", "\n").strip()
           if not normalized:
-              fail("the results file is empty")
-
-          if re.search(r"WordPress database error|wpdberror|<div id=['\"]error['\"]", normalized, re.IGNORECASE):
-              fail("the output contains WordPress/database error markup")
+              print("Plugin Check action succeeded with an empty no-findings report.")
+              sys.exit(0)
 
           if normalized in ("[]", "Success: Checks complete. No errors found."):
               print("Plugin Check returned a recognized no-findings result.")

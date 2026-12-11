@@ -20,6 +20,7 @@ use WpDsgvoForm\Models\Field;
 use WpDsgvoForm\Models\Submission;
 use WpDsgvoForm\Encryption\EncryptionService;
 use WpDsgvoForm\Submission\SubmissionProcessingService;
+use WpDsgvoForm\Submission\SubmissionProcessingMetadataRenderer;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -31,11 +32,13 @@ class SubmissionViewPage {
 	private EncryptionService $encryption;
 	private AuditLogger $audit_logger;
 	private SubmissionProcessingService $processing_service;
+	private SubmissionProcessingMetadataRenderer $processing_metadata_renderer;
 
 	public function __construct( EncryptionService $encryption, AuditLogger $audit_logger ) {
-		$this->encryption         = $encryption;
-		$this->audit_logger       = $audit_logger;
-		$this->processing_service = new SubmissionProcessingService( $audit_logger );
+		$this->encryption                   = $encryption;
+		$this->audit_logger                 = $audit_logger;
+		$this->processing_service           = new SubmissionProcessingService( $audit_logger );
+		$this->processing_metadata_renderer = new SubmissionProcessingMetadataRenderer();
 	}
 
 	/**
@@ -248,7 +251,7 @@ class SubmissionViewPage {
 								?>
 							</td>
 						</tr>
-						<?php $this->render_processing_metadata( $submission ); ?>
+						<?php $this->processing_metadata_renderer->render_admin_row( $submission ); ?>
 						<?php if ( $submission->expires_at ) : ?>
 							<tr>
 								<th><?php esc_html_e( 'Ablaufdatum', 'wp-dsgvo-form' ); ?></th>
@@ -328,43 +331,6 @@ class SubmissionViewPage {
 				</table>
 			</div>
 		</div>
-		<?php
-	}
-
-	/**
-	 * Renders the processing actor and localized processing time.
-	 *
-	 * @param Submission $submission The submission.
-	 * @return void
-	 */
-	private function render_processing_metadata( Submission $submission ): void {
-		if ( null === $submission->processed_by || null === $submission->processed_at ) {
-			return;
-		}
-
-		$processor      = get_userdata( $submission->processed_by );
-		$processor_name = $processor && '' !== $processor->display_name
-			? $processor->display_name
-			: sprintf(
-				/* translators: %d: WordPress user ID */
-				__( 'Benutzer #%d', 'wp-dsgvo-form' ),
-				$submission->processed_by
-			);
-		?>
-		<tr>
-			<th><?php esc_html_e( 'Bearbeitet', 'wp-dsgvo-form' ); ?></th>
-			<td>
-				<?php echo esc_html( $processor_name ); ?><br>
-				<?php
-				echo esc_html(
-					get_date_from_gmt(
-						$submission->processed_at,
-						get_option( 'date_format' ) . ' ' . get_option( 'time_format' )
-					)
-				);
-				?>
-			</td>
-		</tr>
 		<?php
 	}
 

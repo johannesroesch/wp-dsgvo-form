@@ -133,6 +133,7 @@ class SubmissionDetailViewTest extends TestCase {
 		$output = ob_get_clean();
 
 		$this->assertStringContainsString( 'keine Berechtigung', $output );
+		$this->assertStringNotContainsString( 'scope="row"', $output );
 	}
 
 	// ------------------------------------------------------------------
@@ -555,6 +556,7 @@ class SubmissionDetailViewTest extends TestCase {
 		$this->assertStringContainsString( 'Bearbeitet', $output );
 		$this->assertStringContainsString( 'Ava &lt;script&gt;alert(1)&lt;/script&gt;', $output );
 		$this->assertStringNotContainsString( '<script>alert(1)</script>', $output );
+		$this->assertMatchesRegularExpression( '/<th\b[^>]*\bscope="row"[^>]*>\s*Bearbeitet\s*<\/th>/', $output );
 		$this->assertIsArray( $localized_timestamp );
 		$this->assertSame( '2026-12-11 09:30:00', $localized_timestamp[0] );
 		$this->assertSame( 'd.m.Y H:i', $localized_timestamp[1] );
