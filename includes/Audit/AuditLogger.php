@@ -46,6 +46,7 @@ class AuditLogger {
 		'kek_rotation_rehash',
 		'capability_granted',
 		'capability_revoked',
+		'processed',
 	);
 
 	/**
@@ -125,6 +126,42 @@ class AuditLogger {
 				'%s',
 				'%s',
 			)
+		);
+
+		return false !== $result;
+	}
+
+	/**
+	 * Logs an event without resolving or storing a client IP address.
+	 *
+	 * This explicit path is used for the submission processing marker. The
+	 * ordinary log() method retains its existing IP-capture behavior.
+	 *
+	 * @param int    $user_id       The WordPress user ID performing the action.
+	 * @param string $action        The action type.
+	 * @param int    $submission_id The affected submission ID.
+	 * @param int    $form_id       The affected form ID.
+	 * @param string $created_at    UTC timestamp to store in the audit record.
+	 * @return bool True if the log entry was inserted successfully.
+	 */
+	public function log_without_ip( int $user_id, string $action, int $submission_id, int $form_id, string $created_at ): bool {
+		if ( ! in_array( $action, self::ALLOWED_ACTIONS, true ) ) {
+			return false;
+		}
+
+		global $wpdb;
+		$table = $wpdb->prefix . 'dsgvo_audit_log';
+
+		$result = $wpdb->insert(
+			$table,
+			array(
+				'user_id'       => $user_id,
+				'action'        => $action,
+				'submission_id' => $submission_id,
+				'form_id'       => $form_id,
+				'created_at'    => $created_at,
+			),
+			array( '%d', '%s', '%d', '%d', '%s' )
 		);
 
 		return false !== $result;

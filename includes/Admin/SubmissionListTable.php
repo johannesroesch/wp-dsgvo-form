@@ -247,21 +247,28 @@ class SubmissionListTable extends \WP_List_Table {
 	 * @return string Column HTML.
 	 */
 	protected function column_is_read( $item ): string {
-		if ( $item->is_restricted ) {
-			return '<span class="dashicons dashicons-lock" style="color:#826eb4;" title="'
-				. esc_attr__( 'Gesperrt (Art. 18)', 'wp-dsgvo-form' ) . '"></span> '
-				. esc_html__( 'Gesperrt (Art. 18)', 'wp-dsgvo-form' );
-		}
-
-		if ( $item->is_read ) {
-			return '<span class="dashicons dashicons-yes" style="color:#82878c;" title="'
+		$status = '';
+		if ( null !== $item->processed_by && null !== $item->processed_at ) {
+			$status = '<span class="dashicons dashicons-yes-alt" style="color:#2271b1;" title="'
+				. esc_attr__( 'Bearbeitet', 'wp-dsgvo-form' ) . '"></span> '
+				. '<strong>' . esc_html__( 'Bearbeitet', 'wp-dsgvo-form' ) . '</strong>';
+		} elseif ( $item->is_read ) {
+			$status = '<span class="dashicons dashicons-yes" style="color:#82878c;" title="'
 				. esc_attr__( 'Gelesen', 'wp-dsgvo-form' ) . '"></span> '
 				. esc_html__( 'Gelesen', 'wp-dsgvo-form' );
+		} else {
+			$status = '<span class="dashicons dashicons-email-alt" style="color:#0073aa;" title="'
+				. esc_attr__( 'Ungelesen', 'wp-dsgvo-form' ) . '"></span> '
+				. '<strong>' . esc_html__( 'Ungelesen', 'wp-dsgvo-form' ) . '</strong>';
 		}
 
-		return '<span class="dashicons dashicons-email-alt" style="color:#0073aa;" title="'
-			. esc_attr__( 'Ungelesen', 'wp-dsgvo-form' ) . '"></span> '
-			. '<strong>' . esc_html__( 'Ungelesen', 'wp-dsgvo-form' ) . '</strong>';
+		if ( $item->is_restricted ) {
+			$status .= ' <span class="dashicons dashicons-lock" style="color:#826eb4;" title="'
+				. esc_attr__( 'Gesperrt (Art. 18)', 'wp-dsgvo-form' ) . '"></span> '
+				. '<span>' . esc_html__( 'Gesperrt (Art. 18)', 'wp-dsgvo-form' ) . '</span>';
+		}
+
+		return $status;
 	}
 
 	/**

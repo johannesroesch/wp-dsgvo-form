@@ -79,6 +79,14 @@ Das Plugin MUSS die folgenden Datenschutzprinzipien architektonisch verankern:
 
 > **Hinweis (Klarstellung security-expert v1.4):** Es gibt KEIN IP-basiertes Rate-Limiting mit gespeicherten IP-Hashes. IP-Adressen werden ausschliesslich im Request-Scope verarbeitet und NICHT in der Datenbank oder in Transients gespeichert (SEC-DSGVO-02, SEC-CAP-11). CAPTCHA ist der primaere Spam-Schutz.
 
+### Interne Workflowdaten zur Bearbeitung
+
+Der Bearbeitungsmarker speichert `processed_by` als WordPress-User-ID und `processed_at` als UTC-Zeitstempel in der Einsendung. Zweck ist der interne Nachweis, wer die Einsendung wann als bearbeitet markiert hat. Der Marker ist keine juristische Bestaetigung, dass eine Anfrage oder gesetzliche Pflicht erledigt wurde. In der Detailansicht wird der aktuelle WordPress-Anzeigename ausgegeben; ist das Konto nicht mehr vorhanden oder kein Anzeigename gesetzt, erscheint eine numerische Benutzer-ID.
+
+Die Aufbewahrung und Loeschung dieser Felder ist an die jeweilige Einsendung gekoppelt. Die bestehende Ausnahme fuer eingeschraenkte (Art. 18) Einsendungen von der automatischen Loeschung bleibt unveraendert; eine Bearbeitungsmarkierung fuer eingeschraenkte Einsendungen wird abgewiesen. Bestehende Einsender- und Formulardaten-Exporte bleiben unveraendert; die Bearbeiter-ID wird nicht als Einsenderdatum exportiert.
+
+Der `processed`-Audit-Eintrag enthaelt keine IP-Adresse. Das bereits bestehende `view`-Audit beim Aufruf der Detailansicht behaelt sein bisheriges Verhalten einschliesslich der bisherigen IP-Behandlung; durch den Bearbeitungsmarker wird keine zusaetzliche IP-Erfassung eingefuehrt.
+
 ### 2.2 Besondere Kategorien personenbezogener Daten (Art. 9 DSGVO)
 
 > **[DPO-FINDING-02] WARNUNG — Besondere Datenkategorien moeglich:**

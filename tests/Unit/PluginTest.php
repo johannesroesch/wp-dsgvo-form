@@ -68,8 +68,8 @@ class PluginTest extends TestCase {
 			)
 		);
 
-		// 3 init hooks: register_block, RecipientPage rewrite_rules + hide_admin_bar.
-		Actions\expectAdded( 'init' )->times( 3 );
+		// Block, recipient rewrite/admin-bar hooks and processing-schema check.
+		Actions\expectAdded( 'init' )->times( 4 );
 		Actions\expectAdded( 'rest_api_init' )->once();
 		Actions\expectAdded( 'dsgvo_form_cleanup' )->once();
 
@@ -155,8 +155,8 @@ class PluginTest extends TestCase {
 			)
 		);
 
-		// 3 init hooks: register_block, RecipientPage rewrite_rules + hide_admin_bar.
-		Actions\expectAdded( 'init' )->times( 3 );
+		// Block, recipient rewrite/admin-bar hooks and processing-schema check.
+		Actions\expectAdded( 'init' )->times( 4 );
 		Actions\expectAdded( 'rest_api_init' )->once();
 		Actions\expectAdded( 'dsgvo_form_cleanup' )->once();
 

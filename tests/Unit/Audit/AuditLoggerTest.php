@@ -12,6 +12,7 @@ namespace WpDsgvoForm\Tests\Unit\Audit;
 use WpDsgvoForm\Audit\AuditLogger;
 use WpDsgvoForm\Tests\TestCase;
 use Brain\Monkey\Functions;
+use Mockery;
 
 /**
  * Tests for audit logging (SEC-AUDIT-01 through SEC-AUDIT-05).
@@ -78,9 +79,54 @@ class AuditLoggerTest extends TestCase {
 	 */
 	public function test_log_accepts_all_valid_actions(): void {
 		$this->assertSame(
-			array( 'view', 'export', 'delete', 'restrict', 'privacy_notice_acknowledged', 'kek_rotation', 'kek_rotation_rehash', 'capability_granted', 'capability_revoked' ),
+			array( 'view', 'export', 'delete', 'restrict', 'privacy_notice_acknowledged', 'kek_rotation', 'kek_rotation_rehash', 'capability_granted', 'capability_revoked', 'processed' ),
 			AuditLogger::ALLOWED_ACTIONS
 		);
+	}
+
+	/**
+	 * @test
+	 */
+	public function test_log_without_ip_inserts_processed_event_with_supplied_utc_time(): void {
+		$wpdb = $this->mock_wpdb();
+		$wpdb->shouldReceive( 'insert' )
+			->once()
+			->with(
+				'wp_dsgvo_audit_log',
+				Mockery::on(
+					static function ( array $data ): bool {
+						return 17 === $data['user_id']
+							&& 'processed' === $data['action']
+							&& 42 === $data['submission_id']
+							&& 7 === $data['form_id']
+							&& '2026-12-11 09:30:00' === $data['created_at']
+							&& ! array_key_exists( 'ip_address', $data );
+					}
+				),
+				array( '%d', '%s', '%d', '%d', '%s' )
+			)
+			->andReturn( 1 );
+
+		$this->assertTrue( ( new AuditLogger() )->log_without_ip( 17, 'processed', 42, 7, '2026-12-11 09:30:00' ) );
+	}
+
+	/**
+	 * @test
+	 */
+	public function test_log_without_ip_returns_false_when_insert_fails(): void {
+		$wpdb = $this->mock_wpdb();
+		$wpdb->shouldReceive( 'insert' )->once()->andReturn( false );
+
+		$this->assertFalse( ( new AuditLogger() )->log_without_ip( 17, 'processed', 42, 7, '2026-12-11 09:30:00' ) );
+	}
+
+	/**
+	 * @test
+	 */
+	public function test_log_without_ip_rejects_invalid_action_without_insert(): void {
+		$this->mock_wpdb();
+
+		$this->assertFalse( ( new AuditLogger() )->log_without_ip( 17, 'invalid', 42, 7, '2026-12-11 09:30:00' ) );
 	}
 
 	/**
