@@ -19,6 +19,8 @@ use WpDsgvoForm\Models\Form;
 use WpDsgvoForm\Models\Field;
 use WpDsgvoForm\Models\Submission;
 use WpDsgvoForm\Encryption\EncryptionService;
+use WpDsgvoForm\Submission\SubmissionProcessingService;
+use WpDsgvoForm\Submission\SubmissionProcessingMetadataRenderer;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -29,10 +31,14 @@ class SubmissionViewPage {
 
 	private EncryptionService $encryption;
 	private AuditLogger $audit_logger;
+	private SubmissionProcessingService $processing_service;
+	private SubmissionProcessingMetadataRenderer $processing_metadata_renderer;
 
 	public function __construct( EncryptionService $encryption, AuditLogger $audit_logger ) {
-		$this->encryption   = $encryption;
-		$this->audit_logger = $audit_logger;
+		$this->encryption                   = $encryption;
+		$this->audit_logger                 = $audit_logger;
+		$this->processing_service           = new SubmissionProcessingService( $audit_logger );
+		$this->processing_metadata_renderer = new SubmissionProcessingMetadataRenderer();
 	}
 
 	/**
@@ -63,6 +69,7 @@ class SubmissionViewPage {
 
 		// Handle restrict/unrestrict actions (after IDOR check).
 		$this->handle_actions( $submission_id );
+		$this->handle_process_action( $submission_id );
 
 		// SEC-AUDIT-01: Log every submission view.
 		$this->audit_logger->log( $current_user, 'view', $submission_id, $submission->form_id );
@@ -244,6 +251,7 @@ class SubmissionViewPage {
 								?>
 							</td>
 						</tr>
+						<?php $this->processing_metadata_renderer->render_admin_row( $submission ); ?>
 						<?php if ( $submission->expires_at ) : ?>
 							<tr>
 								<th><?php esc_html_e( 'Ablaufdatum', 'wp-dsgvo-form' ); ?></th>
@@ -365,6 +373,21 @@ class SubmissionViewPage {
 					</p>
 				<?php endif; ?>
 
+				<?php if ( ! $submission->is_restricted && null === $submission->processed_by && null === $submission->processed_at ) : ?>
+					<form method="post" action="<?php echo esc_url( admin_url( 'admin.php?page=' . AdminMenu::MENU_SLUG . '-submissions&action=view&submission_id=' . $submission->id ) ); ?>">
+						<?php wp_nonce_field( 'dsgvo_submission_process_' . $submission->id ); ?>
+						<input type="hidden" name="dsgvo_mark_processed" value="1">
+						<p class="description">
+							<?php esc_html_e( 'Diese Markierung ist dauerhaft und kann nicht rueckgaengig gemacht werden.', 'wp-dsgvo-form' ); ?>
+						</p>
+						<p>
+							<button type="submit" class="button">
+								<?php esc_html_e( 'Als bearbeitet markieren', 'wp-dsgvo-form' ); ?>
+							</button>
+						</p>
+					</form>
+				<?php endif; ?>
+
 				<?php if ( current_user_can( 'dsgvo_form_delete_submissions' ) ) : ?>
 					<?php
 					$delete_url = wp_nonce_url(
@@ -469,6 +492,35 @@ class SubmissionViewPage {
 				'submission_unrestricted',
 				__( 'Sperre aufgehoben.', 'wp-dsgvo-form' ),
 				'success'
+			);
+		}
+	}
+
+	/**
+	 * Handles the irreversible processing marker POST action.
+	 *
+	 * @param int $submission_id Submission ID.
+	 * @return void
+	 */
+	private function handle_process_action( int $submission_id ): void {
+		if ( 'POST' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) || ! isset( $_POST['dsgvo_mark_processed'] ) ) {
+			return;
+		}
+
+		check_admin_referer( 'dsgvo_submission_process_' . $submission_id );
+
+		try {
+			$result  = $this->processing_service->mark_processed( $submission_id, get_current_user_id() );
+			$message = SubmissionProcessingService::RESULT_PROCESSED === $result
+				? __( 'Einsendung wurde als bearbeitet markiert.', 'wp-dsgvo-form' )
+				: __( 'Einsendung ist bereits als bearbeitet markiert.', 'wp-dsgvo-form' );
+			add_settings_error( 'dsgvo_submission_messages', 'submission_processed', $message, 'success' );
+		} catch ( \RuntimeException $error ) {
+			add_settings_error(
+				'dsgvo_submission_messages',
+				'submission_processing_failed',
+				__( 'Die Einsendung konnte nicht als bearbeitet markiert werden. Bitte versuchen Sie es erneut oder wenden Sie sich an die Administration.', 'wp-dsgvo-form' ),
+				'error'
 			);
 		}
 	}

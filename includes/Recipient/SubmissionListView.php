@@ -287,15 +287,21 @@ class SubmissionListView {
 	 * @return string Status label.
 	 */
 	private function get_status_label( Submission $submission ): string {
+		$labels = array();
+
+		if ( null !== $submission->processed_by && null !== $submission->processed_at ) {
+			$labels[] = __( 'Bearbeitet', 'wp-dsgvo-form' );
+		} elseif ( ! $submission->is_read ) {
+			$labels[] = __( 'Neu', 'wp-dsgvo-form' );
+		} else {
+			$labels[] = __( 'Gelesen', 'wp-dsgvo-form' );
+		}
+
 		if ( $submission->is_restricted ) {
-			return __( 'Gesperrt (Art. 18)', 'wp-dsgvo-form' );
+			$labels[] = __( 'Gesperrt (Art. 18)', 'wp-dsgvo-form' );
 		}
 
-		if ( ! $submission->is_read ) {
-			return __( 'Neu', 'wp-dsgvo-form' );
-		}
-
-		return __( 'Gelesen', 'wp-dsgvo-form' );
+		return implode( ' · ', $labels );
 	}
 
 	/**

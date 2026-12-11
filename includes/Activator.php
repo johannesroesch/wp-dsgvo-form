@@ -44,6 +44,9 @@ class Activator {
 	 * @return void
 	 */
 	public static function maybe_upgrade(): void {
+		// Process-marker schema is migrated independently of the plugin version.
+		self::maybe_migrate_submission_processing_schema();
+
 		$stored_version = get_option( 'wpdsgvo_db_version', '0' );
 
 		if ( WPDSGVO_VERSION === $stored_version ) {
@@ -61,6 +64,98 @@ class Activator {
 		delete_option( 'wpdsgvo_captcha_sri_hash' );
 
 		update_option( 'wpdsgvo_db_version', WPDSGVO_VERSION );
+	}
+
+	/**
+	 * Adds processing-marker columns to existing installations.
+	 *
+	 * The dedicated guard ensures this migration also runs when the plugin
+	 * version did not change. Existing rows remain NULL/NULL and the migration
+	 * can safely retry if the database reports an error.
+	 *
+	 * @return void
+	 */
+	public static function maybe_migrate_submission_processing_schema(): void {
+		if ( '1' === get_option( 'wpdsgvo_processing_schema_version', '0' ) ) {
+			return;
+		}
+
+		global $wpdb;
+		$table = $wpdb->prefix . 'dsgvo_submissions';
+		if ( ! self::submission_table_exists( $table ) ) {
+			return;
+		}
+
+		self::migrate_processing_columns( $table );
+	}
+
+	/**
+	 * Checks for the submission table without querying a possibly absent table.
+	 *
+	 * @param string $table Trusted submission table name.
+	 * @return bool Whether the exact table exists.
+	 */
+	private static function submission_table_exists( string $table ): bool {
+		global $wpdb;
+
+		$query                    = $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $table ) );
+		$previous_suppress_errors = $wpdb->suppress_errors();
+		try {
+			$result = $wpdb->query( $query );
+		} finally {
+			$wpdb->suppress_errors( $previous_suppress_errors );
+		}
+
+		if ( false === $result ) {
+			error_log( '[wp-dsgvo-form] Could not check for the submissions table during schema migration.' ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Controlled diagnostic without database details or personal data.
+			return false;
+		}
+
+		if ( 0 === $result ) {
+			return false;
+		}
+
+		return $table === $wpdb->get_var();
+	}
+
+	/**
+	 * Adds and verifies the processing marker columns before setting the guard.
+	 *
+	 * @param string $table Trusted submission table name.
+	 * @return void
+	 */
+	private static function migrate_processing_columns( string $table ): void {
+		global $wpdb;
+
+		$columns = $wpdb->get_results( "SHOW COLUMNS FROM `{$table}`", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Trusted table name from the WordPress prefix.
+		if ( ! is_array( $columns ) ) {
+			return;
+		}
+
+		$column_names = array_column( $columns, 'Field' );
+		$additions    = array();
+
+		if ( ! in_array( 'processed_by', $column_names, true ) ) {
+			$additions[] = 'ADD COLUMN processed_by bigint(20) unsigned NULL DEFAULT NULL AFTER is_restricted';
+		}
+
+		if ( ! in_array( 'processed_at', $column_names, true ) ) {
+			$additions[] = 'ADD COLUMN processed_at datetime NULL DEFAULT NULL AFTER processed_by';
+		}
+
+		if ( ! empty( $additions ) && false === $wpdb->query( "ALTER TABLE `{$table}` " . implode( ', ', $additions ) ) ) { // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Trusted table and hardcoded column definitions.
+			return;
+		}
+
+		$columns = $wpdb->get_results( "SHOW COLUMNS FROM `{$table}`", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Trusted table name from the WordPress prefix.
+		if ( ! is_array( $columns ) ) {
+			return;
+		}
+
+		$column_names = array_column( $columns, 'Field' );
+		if ( in_array( 'processed_by', $column_names, true ) && in_array( 'processed_at', $column_names, true ) ) {
+			update_option( 'wpdsgvo_processing_schema_version', '1' );
+		}
 	}
 
 	/**
@@ -273,6 +368,8 @@ class Activator {
 				email_lookup_hash varchar(64) DEFAULT NULL,
 				is_read tinyint(1) NOT NULL DEFAULT 0,
 				is_restricted tinyint(1) NOT NULL DEFAULT 0,
+				processed_by bigint(20) unsigned NULL DEFAULT NULL,
+				processed_at datetime NULL DEFAULT NULL,
 				consent_timestamp datetime DEFAULT NULL,
 				consent_text_version int unsigned DEFAULT NULL,
 				consent_locale varchar(10) NOT NULL DEFAULT 'de_DE',

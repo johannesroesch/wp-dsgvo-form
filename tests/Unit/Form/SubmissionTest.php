@@ -887,6 +887,45 @@ class SubmissionTest extends TestCase {
 		$this->assertSame( 'de_DE', $sub->consent_locale );
 	}
 
+	/**
+	 * @test
+	 */
+	public function test_from_row_maps_processing_actor_and_utc_timestamp(): void {
+		$wpdb = $this->mock_wpdb();
+		$wpdb->shouldReceive( 'get_row' )->once()->andReturn(
+			array(
+				'id'           => 42,
+				'form_id'      => 1,
+				'processed_by' => '17',
+				'processed_at' => '2026-12-11 09:30:00',
+			)
+		);
+
+		$submission = Submission::find( 42 );
+
+		$this->assertSame( 17, $submission->processed_by );
+		$this->assertSame( '2026-12-11 09:30:00', $submission->processed_at );
+	}
+
+	/**
+	 * @test
+	 * Legacy rows without the nullable marker columns remain unprocessed.
+	 */
+	public function test_from_row_defaults_missing_processing_columns_to_null(): void {
+		$wpdb = $this->mock_wpdb();
+		$wpdb->shouldReceive( 'get_row' )->once()->andReturn(
+			array(
+				'id'      => 42,
+				'form_id' => 1,
+			)
+		);
+
+		$submission = Submission::find( 42 );
+
+		$this->assertNull( $submission->processed_by );
+		$this->assertNull( $submission->processed_at );
+	}
+
 	// ──────────────────────────────────────────────────
 	// consent_locale — DPO-FINDING-13
 	// ──────────────────────────────────────────────────

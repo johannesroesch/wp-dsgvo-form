@@ -14,10 +14,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        wp-version: ['7.0', '6.9', '6.8', '6.7']
+        wp-version: ['7.2', '7.1', '7.0', '6.9', '6.8', '6.7']
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Pin wp-env to selected WordPress release
+        run: |
+          printf '{ "core": "WordPress/WordPress#%s" }\n' "$WP_VERSION" > "$GITHUB_WORKSPACE/.wp-env.override.json"
+        env:
+          WP_VERSION: ${{ matrix.wp-version }}
 
       - uses: actions/setup-node@v4
         with:
@@ -28,11 +34,115 @@ jobs:
 
       - run: npm run build
 
-      - uses: WordPress/plugin-check-action@v1
+      - id: plugin_check_action
+        uses: WordPress/plugin-check-action@10857da14b6c2246d15402b3e69f777edcf8c12e # v1
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
           build-dir: './'
           wp-version: ${{ matrix.wp-version }}
           exclude-directories: 'node_modules,vendor,tests,build,.github,bin'
-          exclude-files: '.env.example,.eslintrc.js,.browserslistrc,.gitleaks.toml,.gitignore,eslint.config.js,phpstan-bootstrap.php,phpstan.neon,composer.json,composer.lock,package.json,package-lock.json'
+          exclude-files: '.env.example,.wp-env.override.json,.eslintrc.js,.browserslistrc,.gitleaks.toml,.gitignore,eslint.config.js,phpstan-bootstrap.php,phpstan.neon,composer.json,composer.lock,package.json,package-lock.json'
           ignore-warnings: 'false'
+
+      - name: Verify resolved WordPress version
+        env:
+          WP_VERSION: ${{ matrix.wp-version }}
+        run: |
+          version_output="$(wp-env run cli wp --skip-plugins --skip-themes core version)"
+          actual_version="$(printf '%s\n' "$version_output" | awk '/^[0-9]+\.[0-9]+(\.[0-9]+)?$/ { version = $0 } END { print version }')"
+          if [ -z "$actual_version" ]; then
+            echo "::error::Could not determine the WordPress core version from wp-env output."
+            printf '%s\n' "$version_output"
+            exit 1
+          fi
+          case "$actual_version" in
+            "$WP_VERSION"|"$WP_VERSION".*)
+              echo "Verified WordPress core $actual_version for matrix version $WP_VERSION."
+              ;;
+            *)
+              echo "::error::Expected WordPress $WP_VERSION but wp-env resolved $actual_version."
+              exit 1
+              ;;
+          esac
+
+      - name: Validate Plugin Check report
+        if: ${{ success() && steps.plugin_check_action.outcome == 'success' }}
+        env:
+          RESULT_FILE: ${{ runner.temp }}/plugin-check-results.txt
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          def fail(reason):
+              print(f"::error::Plugin Check did not produce a valid results report: {reason}")
+              sys.exit(1)
+
+          report_path = Path(os.environ["RESULT_FILE"])
+          try:
+              content = report_path.read_text(encoding="utf-8")
+          except OSError as error:
+              fail(f"cannot read {report_path}: {error}")
+
+          if re.search(r"WordPress database error|wpdberror|<div id=['\"]error['\"]", content, re.IGNORECASE):
+              fail("the output contains WordPress/database error markup")
+
+          normalized = content.replace("\r\n", "\n").strip()
+          if not normalized:
+              print("Plugin Check action succeeded with an empty no-findings report.")
+              sys.exit(0)
+
+          if normalized in ("[]", "Success: Checks complete. No errors found."):
+              print("Plugin Check returned a recognized no-findings result.")
+              sys.exit(0)
+
+          lines = normalized.split("\n")
+          records = 0
+          index = 0
+          while index < len(lines):
+              if not lines[index].strip():
+                  index += 1
+                  continue
+
+              if not lines[index].startswith("FILE: "):
+                  fail(f"unexpected output at line {index + 1}: {lines[index][:160]}")
+
+              file_name = lines[index][len("FILE: "):].strip()
+              if not file_name:
+                  fail(f"empty file name at line {index + 1}")
+
+              index += 1
+              if index >= len(lines):
+                  fail(f"missing JSON results for {file_name}")
+
+              try:
+                  results = json.loads(lines[index])
+              except json.JSONDecodeError as error:
+                  fail(f"invalid JSON results for {file_name}: {error}")
+
+              if not isinstance(results, list):
+                  fail(f"results for {file_name} are not a JSON array")
+
+              for result in results:
+                  if not isinstance(result, dict):
+                      fail(f"a result for {file_name} is not an object")
+                  if result.get("type") not in ("ERROR", "WARNING"):
+                      fail(f"a result for {file_name} has an invalid type")
+                  if not isinstance(result.get("line"), int) or isinstance(result.get("line"), bool):
+                      fail(f"a result for {file_name} has an invalid line")
+                  if not isinstance(result.get("column"), int) or isinstance(result.get("column"), bool):
+                      fail(f"a result for {file_name} has an invalid column")
+                  if not isinstance(result.get("code"), str) or not isinstance(result.get("message"), str):
+                      fail(f"a result for {file_name} is missing code/message strings")
+
+              records += 1
+              index += 1
+
+          if records == 0:
+              fail("no FILE records or recognized no-findings result were present")
+
+          print(f"Validated {records} Plugin Check file-result record(s).")
+          PY
