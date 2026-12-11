@@ -35,7 +35,7 @@ jobs:
       - run: npm run build
 
       - id: plugin_check_action
-        uses: WordPress/plugin-check-action@v1
+        uses: WordPress/plugin-check-action@10857da14b6c2246d15402b3e69f777edcf8c12e # v1
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
           build-dir: './'
