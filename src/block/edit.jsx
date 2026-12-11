@@ -75,7 +75,7 @@ export default function Edit( { attributes, setAttributes } ) {
 		formId > 0
 			? `${
 					window.dsgvoFormAdmin?.adminUrl || '/wp-admin/'
-			  }admin.php?page=dsgvo-form&action=edit&form_id=${ formId }`
+				}admin.php?page=dsgvo-form&action=edit&form_id=${ formId }`
 			: null;
 
 	return (

@@ -123,7 +123,7 @@ lint-js:
     - uses: actions/checkout@v4
     - uses: actions/setup-node@v4
       with:
-        node-version: '20'
+        node-version: '24.15.0'
         cache: 'npm'
     - run: npm ci
     - run: npm run lint:js
@@ -141,7 +141,7 @@ lint-css:
     - uses: actions/checkout@v4
     - uses: actions/setup-node@v4
       with:
-        node-version: '20'
+        node-version: '24.15.0'
         cache: 'npm'
     - run: npm ci
     - run: npm run lint:css
@@ -231,7 +231,7 @@ security-audit:
         php-version: '8.2'
     - uses: actions/setup-node@v4
       with:
-        node-version: '20'
+        node-version: '24.15.0'
         cache: 'npm'
     - run: composer install --prefer-dist
     - run: composer audit
@@ -344,7 +344,7 @@ tests-php:
 **Coverage:** Upload nur von PHP 8.2 (eine Version reicht für Codecov)  
 **Budget (Performance-Expert):** PHPUnit ≤2 Minuten
 
-#### JavaScript Tests (Jest)
+#### JavaScript Tests (Vitest)
 
 ```yaml
 tests-js:
@@ -355,7 +355,7 @@ tests-js:
     - uses: actions/checkout@v4
     - uses: actions/setup-node@v4
       with:
-        node-version: '20'
+        node-version: '24.15.0'
         cache: 'npm'
     - run: npm ci
     - run: npm run test:js -- --coverage
@@ -365,6 +365,10 @@ tests-js:
         flags: javascript
         token: ${{ secrets.CODECOV_TOKEN }}
 ```
+
+**Runner:** `@wordpress/scripts@37.3.0` runs the project-installed Vitest 5 through `wp-scripts test-unit-js`. The project command is `npm run test:js -- --coverage`.
+
+**Configuration:** `vitest.config.mjs` selects the jsdom environment, React transform, aliases, and V8 coverage; `vitest.setup.js` installs the Testing Library matchers and cleanup.
 
 ### 2.5 Build-Verifikation (Stufe 3)
 
@@ -380,7 +384,7 @@ build:
         php-version: '8.2'
     - uses: actions/setup-node@v4
       with:
-        node-version: '20'
+        node-version: '24.15.0'
         cache: 'npm'
     - run: npm ci && npm run build
     - run: composer install --no-dev --optimize-autoloader
@@ -578,7 +582,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24.15.0'
       - run: npm ci
       - run: npm audit --audit-level=moderate
 
@@ -628,7 +632,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24.15.0'
           cache: 'npm'
 
       - name: Extract version from tag
@@ -729,7 +733,7 @@ jobs:
 | **@wordpress/eslint-plugin** | WordPress JS Standards | Kostenlos | MUSS | Quality |
 | **Stylelint** | CSS Linting + Browser-Targets | Kostenlos | MUSS | UX |
 | **PHPUnit** | PHP Tests (936 Tests) | Kostenlos | MUSS | Quality |
-| **Jest** | JS Tests | Kostenlos | MUSS | Quality |
+| **Vitest 5** | JS Tests | Kostenlos | MUSS | Quality |
 | **Codecov** | Coverage 80%/90% | Kostenlos (OSS) | MUSS | Quality |
 | **gitleaks** | Secret Detection | Kostenlos | MUSS | Security |
 | **GitHub CodeQL** | SAST (JS required, PHP informativ) | Kostenlos | MUSS/SOLL | Security |

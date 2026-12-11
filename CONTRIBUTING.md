@@ -4,14 +4,14 @@
 
 - **PHP 8.1+**
 - **Composer** — [getcomposer.org](https://getcomposer.org/)
-- **Node.js 18+** and **npm**
+- **Node.js 24.15.0** (CI version; supported range: `^24.15.0 || >=26.0.0`) and **npm**
 - **WP-CLI** — required for i18n scripts (`wp i18n make-pot`, `make-mo`, `make-json`). Install: [wp-cli.org](https://wp-cli.org/#installing)
 
 ## Setup
 
 ```sh
 composer install
-npm install
+npm ci
 ```
 
 ## Build
@@ -35,8 +35,11 @@ npm run lint:css        # Stylelint (WordPress preset)
 
 ```sh
 composer test           # PHPUnit (unit + integration)
-npm run test:js         # Jest (JavaScript tests)
+npm run test:js         # Vitest (JavaScript tests)
+npm run test:js -- --coverage  # Run Vitest with coverage (CI command)
 ```
+
+JavaScript tests use the project config in `vitest.config.mjs` and setup in `vitest.setup.js`.
 
 ## Internationalization (i18n)
 

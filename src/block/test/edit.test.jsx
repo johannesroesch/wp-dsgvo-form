@@ -1,25 +1,27 @@
 /**
- * Tests for Edit component.
+ * Tests for the JSX Edit component.
  *
  * @package
  */
 
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor, act } from '@testing-library/react';
-import '@testing-library/jest-dom';
 import apiFetch from '@wordpress/api-fetch';
 import Edit from '../edit';
 
-// Mock WordPress packages.
-jest.mock( '@wordpress/api-fetch' );
+const apiFetchMock = vi.hoisted( () => vi.fn() );
 
-jest.mock( '@wordpress/block-editor', () => ( {
+// Mock WordPress packages.
+vi.mock( '@wordpress/api-fetch', () => ( { default: apiFetchMock } ) );
+
+vi.mock( '@wordpress/block-editor', () => ( {
 	useBlockProps: () => ( { className: 'wp-block-dsgvo-form' } ),
 	InspectorControls: ( { children } ) => (
 		<div data-testid="inspector">{ children }</div>
 	),
 } ) );
 
-jest.mock( '@wordpress/components', () => ( {
+vi.mock( '@wordpress/components', () => ( {
 	PanelBody: ( { children } ) => (
 		<div data-testid="panel-body">{ children }</div>
 	),
@@ -52,18 +54,18 @@ jest.mock( '@wordpress/components', () => ( {
 	),
 } ) );
 
-jest.mock( '@wordpress/i18n', () => ( {
+vi.mock( '@wordpress/i18n', () => ( {
 	__: ( str ) => str,
 } ) );
 
 describe( 'Edit component', () => {
 	const defaultProps = {
 		attributes: { formId: 0 },
-		setAttributes: jest.fn(),
+		setAttributes: vi.fn(),
 	};
 
 	afterEach( () => {
-		jest.clearAllMocks();
+		vi.clearAllMocks();
 	} );
 
 	it( 'shows spinner while loading forms', async () => {

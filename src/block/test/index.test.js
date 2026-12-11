@@ -4,20 +4,24 @@
  * @package
  */
 
-import { registerBlockType } from '@wordpress/blocks';
+import { describe, expect, it, vi } from 'vitest';
 import metadata from '../block.json';
 
-// Mock all heavy WordPress packages to avoid ESM import issues.
-jest.mock( '@wordpress/blocks', () => ( {
-	registerBlockType: jest.fn(),
+const { registerBlockTypeMock } = vi.hoisted( () => ( {
+	registerBlockTypeMock: vi.fn(),
 } ) );
 
-jest.mock( '@wordpress/block-editor', () => ( {
+// Mock all heavy WordPress packages to avoid ESM import issues.
+vi.mock( '@wordpress/blocks', () => ( {
+	registerBlockType: registerBlockTypeMock,
+} ) );
+
+vi.mock( '@wordpress/block-editor', () => ( {
 	useBlockProps: () => ( {} ),
 	InspectorControls: ( { children } ) => children,
 } ) );
 
-jest.mock( '@wordpress/components', () => ( {
+vi.mock( '@wordpress/components', () => ( {
 	PanelBody: ( { children } ) => children,
 	SelectControl: () => null,
 	Placeholder: () => null,
@@ -25,25 +29,23 @@ jest.mock( '@wordpress/components', () => ( {
 	ExternalLink: ( { children } ) => children,
 } ) );
 
-jest.mock( '@wordpress/element', () => ( {
-	useEffect: jest.fn(),
-	useState: jest.fn( ( init ) => [ init, jest.fn() ] ),
+vi.mock( '@wordpress/element', () => ( {
+	useEffect: vi.fn(),
+	useState: vi.fn( ( init ) => [ init, vi.fn() ] ),
 } ) );
 
-jest.mock( '@wordpress/api-fetch', () => jest.fn() );
+vi.mock( '@wordpress/api-fetch', () => ( { default: vi.fn() } ) );
 
-jest.mock( '@wordpress/i18n', () => ( {
+vi.mock( '@wordpress/i18n', () => ( {
 	__: ( str ) => str,
 } ) );
 
 describe( 'Block registration', () => {
-	beforeAll( () => {
-		require( '../index' );
-	} );
-
-	it( 'calls registerBlockType with block.json metadata', () => {
-		expect( registerBlockType ).toHaveBeenCalledTimes( 1 );
-		expect( registerBlockType ).toHaveBeenCalledWith(
+	it( 'calls registerBlockType with block.json metadata', async () => {
+		vi.resetModules();
+		await import( '../index.js?block-registration-test' );
+		expect( registerBlockTypeMock ).toHaveBeenCalledTimes( 1 );
+		expect( registerBlockTypeMock ).toHaveBeenCalledWith(
 			metadata,
 			expect.objectContaining( {
 				edit: expect.any( Function ),

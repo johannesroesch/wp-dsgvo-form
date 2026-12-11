@@ -467,6 +467,45 @@ Das Plugin verwendet **Envelope Encryption** mit einer dreistufigen Schlüsselhi
 - **[SEC-VULN-01]** `npm audit` MUSS als Teil des Build-Prozesses laufen. Build schlägt bei bekannten high/critical Vulnerabilities fehl.
 - **[SEC-VULN-02]** Dokumentierter Prozess für Security-Updates: Bei bekannter Schwachstelle in einer Dependency innerhalb von 72h patchen oder Workaround bereitstellen.
 
+#### 11.6.1 PR5 npm-Toolchain-Audit: begrenzte Scope-Ausnahmen (2026-12-11)
+
+Diese Bewertung gilt ausschließlich für den folgenden unveränderlichen PR5-Snapshot:
+
+| Artefakt | SHA-256 |
+|----------|---------|
+| `package.json` | `c63590fc71505d3d7ca5f3e6060acc4db9aa042209af7b5931c4c1f7802e5691` |
+| `package-lock.json` | `d2c6bddaa917b6390170ce111771597a35bae253d3a50d5f6d394ac3172ae209` |
+| Full-audit-JSON | `e9770db858d0ed38cacca6cb9905c57b4ed1d8936902e4c29e815bd8c469f958` |
+
+Audit-Umgebung: Node `v24.15.0`, npm `11.12.1`, Registry `https://registry.npmjs.org/`. `npm audit --json` endete mit Exit 1 und meldete **16 Paket-/Abhängigkeits-Einträge**: 13 moderate, 3 low, 0 high/critical. Das ist ausdrücklich **kein sauberer Full-Audit**. Der separate Lauf `npm audit --omit=dev --audit-level=moderate --json` endete mit Exit 0 und 0 Findings; er bewertet nicht den Dev-Toolchain-Graphen. Beide Ergebnisse dürfen nicht miteinander gleichgesetzt werden.
+
+Die beiden früheren High-Befunde sind in genau diesem Lockfile behoben: die erfassten `js-yaml`-4-Pfade verwenden `4.3.3` (High-Fixes ab `4.3.2`), und `webpack-bundle-analyzer` verwendet `ws@7.5.15` (Fix ab `7.5.14`). Die aktiven ESLint-/TypeScript-ESLint-Pfade verwenden `minimatch@11.0.12`; Legacy-Pfade, die `minimatch@3.1.5` benötigen, bleiben auf der nicht betroffenen v3-Linie. Der frühere globale Major-Override von `minimatch` ist entfernt.
+
+Die folgenden verbleibenden Toolchain-Advisories erhalten eine **nur für diesen Snapshot und die unten genannten, derzeit nicht ausgeführten Pfade** geltende Scope-Ausnahme. Sie sind weder „wegignorierte Dev-Dependencies“ noch eine Behauptung, der Full-Audit sei sauber:
+
+| Advisory(s) / Lockfile-Pfad | Aktueller Befund und erreichbarer Pfad | Scope-Ausnahme und Neubewertung |
+|---|---|---|
+| `GHSA-4x64-245j-54h4`, `GHSA-2xp8-p559-r942`, `GHSA-9j36-46c5-8qff`; `css-what@6.2.2` → `css-select@5.2.2` → `svgo@3.3.5` → SVGR/PostCSS-SVGO | CSS-Selector-Serialisierung/Parsing kann Scope verlassen oder bei tief verschachtelten Selektoren den Stack erschöpfen. Im Snapshot gibt es keine getrackten `src/**/*.svg`-Dateien und keine SVG-Data-URI in den Frontend-Quellen; ein normaler Build hat damit keinen SVG-Eingabepfad zu diesem Parser. | Gilt nur solange keine SVG-Datei, kein SVG-Import und keine CSS-SVG-Data-URI durch den Build verarbeitet wird. Bei erstem solchen Input Parent-Kette auf `css-what >=8.1.0`-kompatible Versionen aktualisieren und erneut auditieren; kein Major-Override erzwingen. |
+| `GHSA-c6wh-w8c3-cv3g`; `glob@7.2.3` → `npm-packlist@3.0.0` → `@wordpress/scripts` | Absolute Ignore-Muster können bei `{}` im `root`/`cwd` ausfallen. Die Root-Skripte und CI rufen weder `npm pack` noch `wp-scripts plugin-zip` auf. Der Releasepfad nutzt `bin/build-release.sh` mit eigenem ZIP-Aufruf und schließt `node_modules` aus. | Gilt nur solange diese Pack-/Plugin-Zip-Befehle nicht verwendet werden und kein brace-haltiger Pfad durch `glob`/`npm-packlist` verarbeitet wird. Bei Änderung auf npm-Packlist-Paketierung oder brace-haltigen Arbeitsverzeichnissen Parent-Update auf `glob >=14.0.6`-kompatible Version prüfen. |
+| `GHSA-r3ph-w7gj-g6xm` (`js-yaml@5.2.3`), `GHSA-r4xh-jqrq-34v2` (`smol-toml@1.7.2`), `GHSA-238p-pmpm-9mq7` (`katex@0.16.47`), `GHSA-g3hv-75wg-m249` / `GHSA-c859-jr93-m5j4` (`minimatch@10.2.5`) unter `markdownlint-cli@0.49.1` | Der Lockfile-Pfad führt über `@wordpress/scripts` zu `markdownlint-cli`; darin liegen YAML-/TOML-/Markdown-Parser und die v10-Minimatch-Kopie. Read-only `npm explain minimatch@10.2.5` zeigt ausschließlich diesen Parent-Pfad. `@vitest/coverage-v8@5.1.2` ist im Testgraph vorhanden, aber ohne Minimatch-Pfad; `test-exclude` ist nicht im Lockfile. Die ausgeführten Root-Skripte/CI rufen kein `lint:md`, `wp-scripts lint-md-docs` oder `markdownlint-cli` auf. `npm ci` installiert diese Binärdatei, führt sie aber nicht als Projektkommando aus. Ausgeführte ESLint-/Testpfade nutzen stattdessen die gepatchte v11.0.12 bzw. nicht betroffene v3.1.5. | Gilt nur solange kein Markdownlint-Kommando ausgeführt wird. Vor Einführung von `lint:md`, `wp-scripts lint-md-docs` oder direktem Markdownlint-Aufruf muss der Parent-Graph auf `js-yaml >=5.4.1`, `smol-toml >=1.9.0`, `katex >=0.18.2` und eine Minimatch-Linie `>=11.0.8` kompatibel aktualisiert und getestet werden; aktuelle Parent-Ranges erlauben diese Fixes nicht unverändert. |
+
+`@wordpress/scripts`, `css-select`, `svgo`, `npm-packlist` und `markdownlint-cli` erscheinen teilweise als NPM-Aggregate für die genannten transitiven Advisory-Pfade; sie sind keine zusätzlichen, unabhängigen Advisories. Das `fixAvailable`-Vorschlagsergebnis auf `@wordpress/scripts@35.0.0` wäre ein Major-Downgrade gegenüber `37.3.0` und ist nicht pauschal zu verwenden.
+
+**CI-/Gate-Entscheidung:** `.github/workflows/ci.yml` und `security-audit.yml` führen derzeit `npm audit --omit=dev --audit-level=moderate` aus; dadurch werden diese Dev-Toolchain-Restbefunde nicht voll geprüft. `.github/workflows/dependency-review.yml` behält `fail-on-severity: moderate`. Keine globale Schwellenwertsenkung und kein pauschales `ignore`. Für genau diesen Snapshot erteilt der Security-Review eine eng begrenzte Entscheidung: falls Dependency Review ausschließlich die oben genannten GHSA-IDs für die dokumentierten, nicht ausgeführten Pfade blockiert, darf eine gezielte GHSA-Allowlist für diese IDs verwendet werden; `fail-on-severity: moderate` bleibt bestehen, und es werden weder Paketnamen noch Severity-Klassen pauschal ignoriert. Jeder neue SVG-Eingabepfad, Markdownlint-/npm-packlist-Aufruf, Analyzer-Aktivierung, geänderte Paket-/Lockfile-SHA oder geändertes CI-Kommando hebt die jeweilige Ausnahme und Allowlist-Freigabe auf und verlangt ein neues Full-Audit vor Release.
+
+#### 11.6.2 PR5 Follow-up: einheitliche Webpack-Auflösung (2026-12-11)
+
+Der danach geprüfte Webpack-Fix ist ein eigener, unveränderlicher Folgesnapshot und ersetzt die Snapshotbindung aus 11.6.1 für die aktualisierte Manifest-/Lockfile-Kombination:
+
+| Artefakt | SHA-256 |
+|----------|---------|
+| `package.json` | `48b1dcd2dd28634c66e4a4d2d6de0750375b9ee46d03f5447d165ba14801a4ce` |
+| `package-lock.json` | `d2d8158d341bd1b748ebf30320a82f796f291e8fe923cc48efdd04e53fdb10d1` |
+| Full-audit-JSON | `ab2f215b3c610c7dca04771d1d863681d618273f012ed7f52ca7fcfb1eb00e73` |
+| Production-audit-JSON | `edac212d18c3f1088d30c92b48c778ff05a13774d1a5422883abb6c7b4301a7d` |
+
+Der Root-Override `webpack: ^5.113.0` löst den Webpack-5-Pfad im Lockfile auf eine gemeinsame `webpack@5.113.0`-Instanz auf. `npm explain webpack` zeigt die `@wordpress/scripts@37.3.0`-Abhängigkeit (`^5.111.0`) sowie die kompatiblen Loader-/Plugin-Peerbereiche an dieser Instanz; es verbleibt kein separater `@wordpress/scripts/node_modules/webpack`-Pfad mit älterer Version. Der Full-Audit blieb bei 16 Einträgen (13 moderate, 3 low, 0 high/critical; Exit 1); der Production-Audit ergab 0 Findings (Exit 0). Es wurden dadurch keine zuvor dokumentierten Advisory-Pfade hinzugefügt oder als „Full-Audit sauber“ umklassifiziert. Die Scope-Ausnahmen aus 11.6.1 gelten für diesen Folgesnapshot weiter, solange Manifest-/Lockfile-SHA, Root-Kommandos und die dort genannten Nicht-Erreichbarkeitsbedingungen unverändert bleiben. Eine abweichende Package-/Lockfile-SHA erfordert einen neuen Audit-Snapshot.
+
 ---
 
 ## Checkliste für Code-Reviews
@@ -503,3 +542,5 @@ Jeder Pull Request MUSS gegen folgende Punkte geprüft werden:
 | 1.5.3 | 2026-04-17 | SEC-DSGVO-04 präzisiert: Hard-Block bei fehlender Einwilligung (HTTP 422, keine Datenspeicherung). Korrespondiert mit LEGAL-CONSENT-06. Nur bei Rechtsgrundlage "Einwilligung" (SEC-DSGVO-14). |
 | 1.5.4 | 2026-04-17 | Validierungsreihenfolge (SEC-VAL-12): Consent vor CAPTCHA prüfen, damit bei fehlender Einwilligung kein externer Service kontaktiert wird. Abstimmung mit DPO (CONSENT-07). |
 | 1.6 | 2026-04-17 | **Envelope Encryption:** Sektion 2 überarbeitet — dreistufige Schlüsselhierarchie (KEK → Form-DEK → File-DEK) dokumentiert. Neue Requirements SEC-ENC-16 bis 19 (DEK-Lifecycle). SEC-ENC-02/03/05/07/10/12/15 an Envelope-Architektur angepasst. Packing-Formate (3 Varianten) spezifiziert. Re-Encryption-Prozess vereinfacht (nur Re-Wrapping der DEKs nötig). |
+| 1.7 | 2026-12-11 | PR5 Node-Toolchain-Advisories mit unveränderlichem Manifest-/Lock-/Audit-Snapshot, exakten Ausführungspfaden und begrenzten Scope-Ausnahmen dokumentiert. Kein Full-Audit-0 behauptet; Revalidierungstrigger festgehalten. |
+| 1.8 | 2026-12-11 | PR5 Webpack-Follow-up mit neuem Manifest-/Lock-/Audit-Snapshot ergänzt; einheitlicher Webpack-5.113.0-Pfad geprüft, Audit-Scope und Gating unverändert. |
