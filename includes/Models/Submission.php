@@ -36,6 +36,8 @@ class Submission {
 	public ?string $consent_locale    = null;
 	public ?int $consent_version_id   = null;
 	public bool $is_restricted        = false;
+	public ?int $processed_by         = null;
+	public ?string $processed_at      = null;
 
 	/**
 	 * Returns the full table name with WordPress prefix.
@@ -107,7 +109,7 @@ class Submission {
 
 		// List view: exclude encrypted_data, iv, auth_tag (Performance-Req §3).
 		$columns = 'id, form_id, submitted_at, is_read, expires_at, '
-			. 'consent_text_version, consent_timestamp, email_lookup_hash, consent_locale, consent_version_id, is_restricted';
+			. 'consent_text_version, consent_timestamp, email_lookup_hash, consent_locale, consent_version_id, is_restricted, processed_by, processed_at';
 
 		$where  = array( 'form_id = %d' );
 		$values = array( $form_id );
@@ -205,7 +207,7 @@ class Submission {
 		$offset   = ( $page - 1 ) * $per_page;
 
 		$columns = 'id, form_id, submitted_at, is_read, expires_at, '
-			. 'consent_text_version, consent_timestamp, email_lookup_hash, consent_locale, consent_version_id, is_restricted';
+			. 'consent_text_version, consent_timestamp, email_lookup_hash, consent_locale, consent_version_id, is_restricted, processed_by, processed_at';
 
 		// SEC-SQL-01: Use %d placeholders for each form ID.
 		$id_placeholders = implode( ',', array_fill( 0, count( $form_ids ), '%d' ) );
@@ -588,6 +590,8 @@ class Submission {
 		$sub->consent_locale       = $row['consent_locale'] ?? null;
 		$sub->consent_version_id   = isset( $row['consent_version_id'] ) ? (int) $row['consent_version_id'] : null;
 		$sub->is_restricted        = (bool) ( $row['is_restricted'] ?? false );
+		$sub->processed_by         = isset( $row['processed_by'] ) ? (int) $row['processed_by'] : null;
+		$sub->processed_at         = $row['processed_at'] ?? null;
 
 		return $sub;
 	}

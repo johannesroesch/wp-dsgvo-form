@@ -27,8 +27,10 @@ class ActivatorTest extends TestCase {
 	private function stub_activation_deps( array $skip = array() ): void {
 		$wpdb                = \Mockery::mock( 'wpdb' );
 		$wpdb->prefix        = 'wp_';
+		$wpdb->last_error    = '';
 		$wpdb->shouldReceive( 'get_charset_collate' )
 			->andReturn( 'DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci' );
+		$wpdb->shouldReceive( 'get_results' )->byDefault()->andReturn( array() );
 
 		$GLOBALS['wpdb'] = $wpdb;
 
@@ -59,6 +61,16 @@ class ActivatorTest extends TestCase {
 				Functions\when( $func )->justReturn( $return );
 			}
 		}
+	}
+
+	/**
+	 * Existing maybe_upgrade scenarios use a database where this independent migration is complete.
+	 */
+	private function expect_processing_schema_migrated(): void {
+		Functions\expect( 'get_option' )
+			->once()
+			->with( 'wpdsgvo_processing_schema_version', '0' )
+			->andReturn( '1' );
 	}
 
 	/**
@@ -276,6 +288,98 @@ class ActivatorTest extends TestCase {
 	/**
 	 * @test
 	 */
+	public function test_new_submission_schema_has_nullable_processing_columns(): void {
+		$this->stub_activation_deps( array( 'dbDelta' ) );
+
+		$submissions_sql = '';
+		Functions\expect( 'dbDelta' )->andReturnUsing(
+			function ( string $sql ) use ( &$submissions_sql ): array {
+				if ( str_contains( $sql, 'dsgvo_submissions' ) && ! str_contains( $sql, 'submission_files' ) ) {
+					$submissions_sql = $sql;
+				}
+				return array();
+			}
+		);
+
+		Activator::activate();
+
+		$this->assertMatchesRegularExpression( '/processed_by bigint\(20\) unsigned NULL DEFAULT NULL/', $submissions_sql );
+		$this->assertMatchesRegularExpression( '/processed_at datetime NULL DEFAULT NULL/', $submissions_sql );
+	}
+
+	/**
+	 * @test
+	 * Migration is independent of the plugin version and keeps old rows unset.
+	 */
+	public function test_processing_schema_migration_adds_nullable_columns_without_plugin_version_bump(): void {
+		$wpdb             = Mockery::mock( 'wpdb' );
+		$wpdb->prefix     = 'wp_';
+		$wpdb->last_error = '';
+		$GLOBALS['wpdb']  = $wpdb;
+
+		Functions\expect( 'get_option' )
+			->once()
+			->with( 'wpdsgvo_processing_schema_version', '0' )
+			->andReturn( '0' );
+		$old_columns = array_map(
+			static fn ( string $name ): array => array( 'Field' => $name ),
+			array( 'id', 'form_id', 'is_restricted' )
+		);
+		$new_columns = array_merge(
+			$old_columns,
+			array( array( 'Field' => 'processed_by' ), array( 'Field' => 'processed_at' ) )
+		);
+		$wpdb->shouldReceive( 'get_results' )->twice()->andReturn( $old_columns, $new_columns );
+		$wpdb->shouldReceive( 'query' )
+			->once()
+			->with( Mockery::on( static function ( string $sql ): bool {
+				return str_contains( $sql, 'processed_by bigint(20) unsigned NULL DEFAULT NULL AFTER is_restricted' )
+					&& str_contains( $sql, 'processed_at datetime NULL DEFAULT NULL AFTER processed_by' );
+			} ) )
+			->andReturn( 0 );
+		Functions\expect( 'update_option' )
+			->once()
+			->with( 'wpdsgvo_processing_schema_version', '1' )
+			->andReturn( true );
+
+		Activator::maybe_migrate_submission_processing_schema();
+	}
+
+	/**
+	 * @test
+	 * Partially migrated tables still add the timestamp after processed_by.
+	 */
+	public function test_processing_schema_migration_positions_missing_timestamp_after_existing_actor(): void {
+		$wpdb             = Mockery::mock( 'wpdb' );
+		$wpdb->prefix     = 'wp_';
+		$wpdb->last_error = '';
+		$GLOBALS['wpdb']  = $wpdb;
+
+		Functions\expect( 'get_option' )
+			->once()
+			->with( 'wpdsgvo_processing_schema_version', '0' )
+			->andReturn( '0' );
+		$columns_with_actor = array_map(
+			static fn ( string $name ): array => array( 'Field' => $name ),
+			array( 'id', 'is_restricted', 'processed_by' )
+		);
+		$complete_columns = array_merge( $columns_with_actor, array( array( 'Field' => 'processed_at' ) ) );
+		$wpdb->shouldReceive( 'get_results' )->twice()->andReturn( $columns_with_actor, $complete_columns );
+		$wpdb->shouldReceive( 'query' )
+			->once()
+			->with( 'ALTER TABLE `wp_dsgvo_submissions` ADD COLUMN processed_at datetime NULL DEFAULT NULL AFTER processed_by' )
+			->andReturn( 0 );
+		Functions\expect( 'update_option' )
+			->once()
+			->with( 'wpdsgvo_processing_schema_version', '1' )
+			->andReturn( true );
+
+		Activator::maybe_migrate_submission_processing_schema();
+	}
+
+	/**
+	 * @test
+	 */
 	public function test_forms_table_has_consent_versioning(): void {
 		$this->stub_activation_deps( array( 'dbDelta' ) );
 
@@ -328,6 +432,7 @@ class ActivatorTest extends TestCase {
 	 */
 	public function test_maybe_upgrade_runs_create_tables_with_purpose_column(): void {
 		$this->stub_activation_deps( array( 'dbDelta', 'get_option', 'update_option' ) );
+		$this->expect_processing_schema_migrated();
 
 		Functions\expect( 'get_option' )
 			->with( 'wpdsgvo_db_version', '0' )
@@ -365,6 +470,7 @@ class ActivatorTest extends TestCase {
 	 */
 	public function test_maybe_upgrade_skips_when_version_matches(): void {
 		$this->stub_activation_deps( array( 'dbDelta', 'get_option' ) );
+		$this->expect_processing_schema_migrated();
 
 		Functions\expect( 'get_option' )
 			->with( 'wpdsgvo_db_version', '0' )
@@ -381,6 +487,7 @@ class ActivatorTest extends TestCase {
 	 */
 	public function test_maybe_upgrade_deletes_deprecated_captcha_options(): void {
 		$this->stub_activation_deps( array( 'dbDelta', 'get_option', 'update_option', 'delete_option' ) );
+		$this->expect_processing_schema_migrated();
 
 		Functions\expect( 'get_option' )
 			->with( 'wpdsgvo_db_version', '0' )
@@ -473,6 +580,7 @@ class ActivatorTest extends TestCase {
 	 */
 	public function test_maybe_upgrade_fields_table_has_width_column(): void {
 		$this->stub_activation_deps( array( 'dbDelta', 'get_option', 'update_option' ) );
+		$this->expect_processing_schema_migrated();
 
 		Functions\expect( 'get_option' )
 			->with( 'wpdsgvo_db_version', '0' )
@@ -543,6 +651,7 @@ class ActivatorTest extends TestCase {
 	 */
 	public function test_maybe_upgrade_skips_capability_migration_when_already_done(): void {
 		$this->stub_activation_deps( array( 'dbDelta', 'get_option', 'update_option', 'delete_option' ) );
+		$this->expect_processing_schema_migrated();
 
 		$option_calls = array();
 
@@ -580,6 +689,7 @@ class ActivatorTest extends TestCase {
 	 */
 	public function test_maybe_upgrade_runs_capability_migration_when_version_zero(): void {
 		$this->stub_activation_deps( array( 'dbDelta', 'get_option', 'update_option', 'get_role', 'get_users', 'delete_option' ) );
+		$this->expect_processing_schema_migrated();
 
 		Functions\expect( 'get_option' )
 			->andReturnUsing(
@@ -641,6 +751,7 @@ class ActivatorTest extends TestCase {
 	 */
 	public function test_maybe_upgrade_migrates_reader_role_capabilities(): void {
 		$this->stub_activation_deps( array( 'dbDelta', 'get_option', 'update_option', 'get_role', 'get_users', 'get_userdata', 'delete_option' ) );
+		$this->expect_processing_schema_migrated();
 
 		Functions\expect( 'get_option' )
 			->andReturnUsing(
@@ -723,6 +834,7 @@ class ActivatorTest extends TestCase {
 	 */
 	public function test_maybe_upgrade_migrates_supervisor_role_capabilities(): void {
 		$this->stub_activation_deps( array( 'dbDelta', 'get_option', 'update_option', 'get_role', 'get_users', 'get_userdata', 'delete_option' ) );
+		$this->expect_processing_schema_migrated();
 
 		Functions\expect( 'get_option' )
 			->andReturnUsing(

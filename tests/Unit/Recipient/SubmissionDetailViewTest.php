@@ -32,9 +32,13 @@ class SubmissionDetailViewTest extends TestCase {
 	private AuditLogger $audit_logger;
 	private SubmissionDetailView $view;
 	private object $wpdb;
+	private array $original_post = array();
+	private ?string $original_request_method = null;
 
 	protected function setUp(): void {
 		parent::setUp();
+		$this->original_post = $_POST;
+		$this->original_request_method = $_SERVER['REQUEST_METHOD'] ?? null;
 
 		$this->access_control = Mockery::mock( AccessControl::class );
 		$this->access_control->shouldReceive( 'is_supervisor' )->byDefault()->andReturn( false );
@@ -42,6 +46,7 @@ class SubmissionDetailViewTest extends TestCase {
 		$this->encryption     = Mockery::mock( EncryptionService::class );
 		$this->audit_logger   = Mockery::mock( AuditLogger::class );
 		$this->audit_logger->shouldReceive( 'log' )->byDefault()->andReturn( true );
+		Functions\when( 'user_can' )->justReturn( true );
 		$this->view           = new SubmissionDetailView( $this->access_control, $this->encryption, $this->audit_logger );
 
 		$this->wpdb         = Mockery::mock( 'wpdb' );
@@ -71,6 +76,9 @@ class SubmissionDetailViewTest extends TestCase {
 				'esc_attr__'    => function ( string $text, string $domain = '' ): string {
 					return $text;
 				},
+				'wp_nonce_field' => function ( string $action ): void {
+					echo '<input type="hidden" data-nonce-action="' . esc_attr( $action ) . '">';
+				},
 				'__'            => function ( string $text, string $domain = '' ): string {
 					return $text;
 				},
@@ -89,6 +97,12 @@ class SubmissionDetailViewTest extends TestCase {
 	protected function tearDown(): void {
 		unset( $GLOBALS['wpdb'] );
 		$_GET = [];
+		$_POST = $this->original_post;
+		if ( null === $this->original_request_method ) {
+			unset( $_SERVER['REQUEST_METHOD'] );
+		} else {
+			$_SERVER['REQUEST_METHOD'] = $this->original_request_method;
+		}
 		parent::tearDown();
 	}
 
@@ -489,9 +503,11 @@ class SubmissionDetailViewTest extends TestCase {
 		Functions\when( 'sanitize_text_field' )->returnArg();
 
 		$sub_row = $this->make_submission_row( [
-			'id'      => '5',
-			'form_id' => '10',
-			'is_read' => '1',
+			'id'           => '5',
+			'form_id'      => '10',
+			'is_read'      => '1',
+			'processed_by' => '11',
+			'processed_at' => '2026-12-11 09:30:00',
 		] );
 		$form_row = $this->make_form_row( [
 			'id'          => '10',
@@ -512,7 +528,20 @@ class SubmissionDetailViewTest extends TestCase {
 			}
 		);
 		Functions\when( 'wp_date' )->justReturn( '01.01.2026 00:00' );
-		Functions\when( 'get_option' )->justReturn( 'Y-m-d' );
+		Functions\when( 'get_option' )->alias(
+			static fn ( string $key ): string => 'date_format' === $key ? 'd.m.Y' : 'H:i'
+		);
+		Functions\when( 'get_userdata' )->justReturn( (object) array( 'display_name' => 'Ava <script>alert(1)</script>' ) );
+		$localized_timestamp = null;
+		Functions\when( 'get_date_from_gmt' )->alias(
+			static function ( string $utc, string $format ) use ( &$localized_timestamp ): string {
+				$localized_timestamp = array( $utc, $format );
+				return '11.12.2026 10:30';
+			}
+		);
+		Functions\when( 'esc_html' )->alias(
+			static fn ( $text ): string => htmlspecialchars( (string) $text, ENT_QUOTES, 'UTF-8' )
+		);
 		Functions\when( 'wp_unslash' )->returnArg();
 
 		ob_start();
@@ -523,6 +552,175 @@ class SubmissionDetailViewTest extends TestCase {
 		$this->assertStringContainsString( 'Kontaktformular', $output );
 		$this->assertStringContainsString( 'consent', $output );
 		$this->assertStringContainsString( 'Rechtsgrundlage', $output );
+		$this->assertStringContainsString( 'Bearbeitet', $output );
+		$this->assertStringContainsString( 'Ava &lt;script&gt;alert(1)&lt;/script&gt;', $output );
+		$this->assertStringNotContainsString( '<script>alert(1)</script>', $output );
+		$this->assertSame( array( '2026-12-11 09:30:00', 'd.m.Y H:i' ), $localized_timestamp );
+		$this->assertStringContainsString( '11.12.2026 10:30', $output );
+	}
+
+	/**
+	 * @test
+	 */
+	public function test_render_shows_irreversibility_warning_before_processing(): void {
+		$this->access_control->shouldReceive( 'can_view_submission' )->with( 1, 5 )->andReturn( true );
+		$_GET = array();
+		Functions\when( 'sanitize_text_field' )->returnArg();
+		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
+		$this->wpdb->shouldReceive( 'get_row' )->andReturn(
+			$this->make_submission_row( array( 'id' => '5', 'form_id' => '10', 'is_read' => '1' ) ),
+			$this->make_form_row( array( 'id' => '10' ) )
+		);
+		$this->wpdb->shouldReceive( 'get_results' )->andReturn( array() );
+		$this->wpdb->shouldReceive( 'insert' )->andReturn( 1 );
+		Functions\when( 'current_time' )->justReturn( '2026-12-11 10:15:30' );
+		Functions\when( 'wp_nonce_url' )->alias( static fn ( string $url ): string => $url . '&_wpnonce=test' );
+		Functions\when( 'wp_date' )->justReturn( '11.12.2026 10:15' );
+		Functions\when( 'get_option' )->justReturn( 'Y-m-d' );
+		Functions\when( 'wp_unslash' )->returnArg();
+
+		ob_start();
+		$this->view->render( 1, 5 );
+		$output = ob_get_clean();
+
+		$this->assertStringContainsString( 'Diese Markierung ist dauerhaft und kann nicht rueckgaengig gemacht werden.', $output );
+		$this->assertStringContainsString( 'Als bearbeitet markieren', $output );
+		$this->assertStringContainsString( 'data-nonce-action="dsgvo_recipient_process_5"', $output );
+	}
+
+	/**
+	 * @test
+	 */
+	public function test_post_processing_action_shows_success_after_first_marker(): void {
+		$stored_row = $this->make_submission_row(
+			array(
+				'id'           => '5',
+				'form_id'      => '10',
+				'is_read'      => '1',
+				'processed_by' => '1',
+				'processed_at' => '2026-12-11 10:15:30',
+			)
+		);
+		$this->prepare_processing_post( $this->make_submission_row( array( 'id' => '5', 'form_id' => '10' ) ), $stored_row );
+		$this->wpdb->shouldReceive( 'query' )->once()->with( 'START TRANSACTION' )->andReturn( 1 );
+		$this->wpdb->shouldReceive( 'query' )->once()->with( Mockery::on( static fn ( string $sql ): bool => str_starts_with( $sql, 'UPDATE `wp_dsgvo_submissions`' ) ) )->andReturn( 1 );
+		$this->wpdb->shouldReceive( 'query' )->once()->with( 'COMMIT' )->andReturn( 1 );
+		$this->audit_logger->shouldReceive( 'log_without_ip' )->once()->with( 1, 'processed', 5, 10, '2026-12-11 10:15:30' )->andReturn( true );
+
+		ob_start();
+		$this->view->render( 1, 5 );
+		$output = ob_get_clean();
+
+		$this->assertStringContainsString( 'Einsendung wurde als bearbeitet markiert.', $output );
+		$this->assertStringContainsString( 'Benutzer #1', $output );
+		$this->assertStringContainsString( '11.12.2026 10:15', $output );
+	}
+
+	/**
+	 * @test
+	 */
+	public function test_post_replay_shows_already_processed_notice_without_new_audit(): void {
+		$stored_row = $this->make_submission_row(
+			array(
+				'id'           => '5',
+				'form_id'      => '10',
+				'is_read'      => '1',
+				'processed_by' => '2',
+				'processed_at' => '2026-12-10 08:00:00',
+			)
+		);
+		$this->prepare_processing_post( $stored_row, $stored_row );
+		$this->wpdb->shouldReceive( 'query' )->once()->with( 'START TRANSACTION' )->andReturn( 1 );
+		$this->wpdb->shouldReceive( 'query' )->once()->with( 'COMMIT' )->andReturn( 1 );
+		$this->audit_logger->shouldReceive( 'log_without_ip' )->never();
+
+		ob_start();
+		$this->view->render( 1, 5 );
+		$output = ob_get_clean();
+
+		$this->assertStringContainsString( 'Einsendung ist bereits als bearbeitet markiert.', $output );
+		$this->assertStringNotContainsString( 'Einsendung wurde als bearbeitet markiert.', $output );
+	}
+
+	/**
+	 * @test
+	 */
+	public function test_processing_failure_notice_is_neutral_for_restricted_submission(): void {
+		$restricted_row = $this->make_submission_row(
+			array(
+				'id'            => '5',
+				'form_id'       => '10',
+				'is_read'       => '1',
+				'is_restricted' => '1',
+			)
+		);
+		$this->prepare_processing_post( $restricted_row, $restricted_row );
+		$this->wpdb->shouldReceive( 'query' )->once()->with( 'START TRANSACTION' )->andReturn( 1 );
+		$this->wpdb->shouldReceive( 'query' )->once()->with( 'ROLLBACK' )->andReturn( 1 );
+		$this->audit_logger->shouldReceive( 'log_without_ip' )->never();
+
+		ob_start();
+		$this->view->render( 1, 5 );
+		$output = ob_get_clean();
+
+		$this->assertStringContainsString( 'Die Einsendung konnte nicht als bearbeitet markiert werden.', $output );
+		$this->assertStringNotContainsString( 'Gesperrte Einsendungen koennen nicht als bearbeitet markiert werden.', $output );
+	}
+
+	/**
+	 * @test
+	 */
+	public function test_processing_nonce_is_bound_to_action_and_submission_object(): void {
+		$this->access_control->shouldReceive( 'can_view_submission' )->once()->with( 1, 5 )->andReturn( true );
+		$_GET = array();
+		$_POST = array( 'dsgvo_mark_processed' => '1', '_wpnonce' => 'wrong-object-nonce' );
+		$_SERVER['REQUEST_METHOD'] = 'POST';
+		Functions\when( 'sanitize_text_field' )->returnArg();
+		Functions\expect( 'wp_verify_nonce' )
+			->once()
+			->with( 'wrong-object-nonce', 'dsgvo_recipient_process_5' )
+			->andReturn( false );
+		Functions\when( 'wp_die' )->alias(
+			static function ( string $message ): void {
+				throw new \RuntimeException( $message );
+			}
+		);
+
+		$this->expectException( \RuntimeException::class );
+		$this->expectExceptionMessage( 'Ungueltige Sicherheitspruefung.' );
+		$this->view->render( 1, 5 );
+	}
+
+	/**
+	 * Configures a public detail-page POST and its subsequent page render.
+	 *
+	 * @param array<string, mixed> $locked_row   Row returned under the service lock.
+	 * @param array<string, mixed> $loaded_row   Row reloaded by the detail page.
+	 */
+	private function prepare_processing_post( array $locked_row, array $loaded_row ): void {
+		$this->access_control->shouldReceive( 'can_view_submission' )->twice()->with( 1, 5 )->andReturn( true );
+		$_GET     = array();
+		$_POST    = array( 'dsgvo_mark_processed' => '1', '_wpnonce' => 'valid-nonce' );
+		$_SERVER['REQUEST_METHOD'] = 'POST';
+		Functions\when( 'sanitize_text_field' )->returnArg();
+		Functions\expect( 'wp_verify_nonce' )
+			->once()
+			->with( 'valid-nonce', 'dsgvo_recipient_process_5' )
+			->andReturn( true );
+		Functions\when( 'wp_nonce_url' )->alias( static fn ( string $url ): string => $url . '&_wpnonce=test' );
+		Functions\when( 'wp_date' )->justReturn( '11.12.2026 10:15' );
+		Functions\when( 'get_option' )->justReturn( 'Y-m-d' );
+		Functions\when( 'get_userdata' )->justReturn( null );
+		Functions\when( 'get_date_from_gmt' )->justReturn( '11.12.2026 10:15' );
+		$this->wpdb->shouldReceive( 'get_var' )->twice()->andReturn( 'InnoDB', 'InnoDB' );
+		$this->wpdb->shouldReceive( 'prepare' )->andReturnUsing( static fn ( string $sql ): string => $sql );
+		$this->wpdb->shouldReceive( 'get_row' )->andReturn(
+			$locked_row,
+			$loaded_row,
+			$this->make_form_row( array( 'id' => '10' ) )
+		);
+		$this->wpdb->shouldReceive( 'get_results' )->andReturn( array() );
+		Functions\when( 'current_time' )->justReturn( '2026-12-11 10:15:30' );
 	}
 
 	// ------------------------------------------------------------------
@@ -548,6 +746,8 @@ class SubmissionDetailViewTest extends TestCase {
 				'email_lookup_hash'    => null,
 				'consent_locale'       => null,
 				'is_restricted'        => '0',
+				'processed_by'         => null,
+				'processed_at'         => null,
 			],
 			$overrides
 		);

@@ -21,6 +21,7 @@ use WpDsgvoForm\Models\Form;
 use WpDsgvoForm\Models\Field;
 use WpDsgvoForm\Models\Submission;
 use WpDsgvoForm\Encryption\EncryptionService;
+use WpDsgvoForm\Submission\SubmissionProcessingService;
 
 /**
  * Renders a single submission detail for the recipient area.
@@ -38,6 +39,7 @@ class SubmissionDetailView {
 	private AccessControl $access_control;
 	private EncryptionService $encryption;
 	private AuditLogger $audit_logger;
+	private SubmissionProcessingService $processing_service;
 	private bool $action_performed = false;
 	private string $action_type    = '';
 
@@ -45,6 +47,7 @@ class SubmissionDetailView {
 		$this->access_control = $access_control;
 		$this->encryption     = $encryption;
 		$this->audit_logger   = $audit_logger;
+		$this->processing_service = new SubmissionProcessingService( $audit_logger, $access_control );
 	}
 
 	/**
@@ -69,6 +72,7 @@ class SubmissionDetailView {
 
 		// Handle restrict/unrestrict actions (after IDOR check).
 		$this->handle_actions( $submission_id, $is_privileged );
+		$this->handle_process_action( $user_id, $submission_id );
 
 		$submission = Submission::find( $submission_id );
 
@@ -204,6 +208,24 @@ class SubmissionDetailView {
 				<?php esc_html_e( 'Sperre aufgehoben.', 'wp-dsgvo-form' ); ?>
 			</div>
 			<?php
+		} elseif ( $this->action_performed && 'processed' === $this->action_type ) {
+			?>
+			<div style="padding:0.75rem 1rem;background:#d4edda;border:1px solid #28a745;border-radius:4px;margin-bottom:1rem;">
+				<?php esc_html_e( 'Einsendung wurde als bearbeitet markiert.', 'wp-dsgvo-form' ); ?>
+			</div>
+			<?php
+		} elseif ( $this->action_performed && 'already_processed' === $this->action_type ) {
+			?>
+			<div style="padding:0.75rem 1rem;background:#f0f6fc;border:1px solid #72aee6;border-radius:4px;margin-bottom:1rem;">
+				<?php esc_html_e( 'Einsendung ist bereits als bearbeitet markiert.', 'wp-dsgvo-form' ); ?>
+			</div>
+			<?php
+		} elseif ( $this->action_performed && 'processing_failed' === $this->action_type ) {
+			?>
+			<div style="padding:0.75rem 1rem;background:#f8d7da;border:1px solid #dc3545;border-radius:4px;margin-bottom:1rem;">
+				<?php esc_html_e( 'Die Einsendung konnte nicht als bearbeitet markiert werden. Bitte versuchen Sie es erneut oder wenden Sie sich an die Administration.', 'wp-dsgvo-form' ); ?>
+			</div>
+			<?php
 		}
 
 		if ( $submission->is_restricted ) {
@@ -304,6 +326,33 @@ class SubmissionDetailView {
 								<?php echo esc_html( $form->title ); ?>
 							</td>
 						</tr>
+						<?php if ( null !== $submission->processed_by && null !== $submission->processed_at ) : ?>
+							<tr style="border-bottom:1px solid #eee;">
+								<th style="padding:0.5rem 1rem;text-align:left;color:#555;">
+									<?php esc_html_e( 'Bearbeitet', 'wp-dsgvo-form' ); ?>
+								</th>
+								<td style="padding:0.5rem 1rem;">
+									<?php
+									$processor = get_userdata( $submission->processed_by );
+									$processor_name = $processor && '' !== $processor->display_name
+										? $processor->display_name
+										: sprintf(
+											/* translators: %d: WordPress user ID */
+											__( 'Benutzer #%d', 'wp-dsgvo-form' ),
+											$submission->processed_by
+										);
+									echo esc_html( $processor_name );
+									echo '<br>';
+									echo esc_html(
+										get_date_from_gmt(
+											$submission->processed_at,
+											get_option( 'date_format' ) . ' ' . get_option( 'time_format' )
+										)
+									);
+									?>
+								</td>
+							</tr>
+						<?php endif; ?>
 						<tr style="border-bottom:1px solid #eee;">
 							<th style="padding:0.5rem 1rem;text-align:left;color:#555;">
 								<?php esc_html_e( 'Eingegangen', 'wp-dsgvo-form' ); ?>
@@ -428,6 +477,19 @@ class SubmissionDetailView {
 				<?php esc_html_e( 'DSGVO-Aktionen', 'wp-dsgvo-form' ); ?>
 			</div>
 			<div style="padding:1rem;">
+				<?php if ( ! $submission->is_restricted && null === $submission->processed_by && null === $submission->processed_at ) : ?>
+					<form method="post" action="<?php echo esc_url( RecipientPage::get_view_url( $submission->id ) ); ?>" style="margin-bottom:1rem;">
+						<?php wp_nonce_field( 'dsgvo_recipient_process_' . $submission->id ); ?>
+						<input type="hidden" name="dsgvo_mark_processed" value="1">
+						<p style="margin:0 0 0.75rem;color:#555;">
+							<?php esc_html_e( 'Diese Markierung ist dauerhaft und kann nicht rueckgaengig gemacht werden.', 'wp-dsgvo-form' ); ?>
+						</p>
+						<button type="submit" style="display:inline-block;padding:0.5rem 1rem;background:#2271b1;border:1px solid #2271b1;border-radius:4px;text-decoration:none;color:#fff;cursor:pointer;">
+							<?php esc_html_e( 'Als bearbeitet markieren', 'wp-dsgvo-form' ); ?>
+						</button>
+					</form>
+				<?php endif; ?>
+
 				<?php if ( $submission->is_restricted && $is_privileged ) : ?>
 					<?php
 					$unrestrict_url = wp_nonce_url(
@@ -454,6 +516,36 @@ class SubmissionDetailView {
 			</div>
 		</div>
 		<?php
+	}
+
+	/**
+	 * Handles the irreversible processing marker POST action.
+	 *
+	 * @param int $user_id       Current user ID.
+	 * @param int $submission_id Submission ID.
+	 * @return void
+	 */
+	private function handle_process_action( int $user_id, int $submission_id ): void {
+		if ( 'POST' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) || ! isset( $_POST['dsgvo_mark_processed'] ) ) {
+			return;
+		}
+
+		if ( ! isset( $_POST['_wpnonce'] ) || ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['_wpnonce'] ) ), 'dsgvo_recipient_process_' . $submission_id ) ) {
+			wp_die(
+				esc_html__( 'Ungueltige Sicherheitspruefung.', 'wp-dsgvo-form' ),
+				esc_html__( 'Zugriff verweigert', 'wp-dsgvo-form' ),
+				array( 'response' => 403 )
+			);
+		}
+
+		try {
+			$result = $this->processing_service->mark_processed( $submission_id, $user_id );
+			$this->action_performed = true;
+			$this->action_type      = $result;
+		} catch ( \RuntimeException $error ) {
+			$this->action_performed = true;
+			$this->action_type      = 'processing_failed';
+		}
 	}
 
 	/**

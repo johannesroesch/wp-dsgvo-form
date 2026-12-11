@@ -17,6 +17,7 @@ use WpDsgvoForm\Audit\AuditLogger;
 use WpDsgvoForm\Encryption\EncryptionService;
 use WpDsgvoForm\Tests\TestCase;
 use Brain\Monkey\Functions;
+use Mockery;
 
 /**
  * Tests for submission detail view page rendering and export.
@@ -35,6 +36,8 @@ class SubmissionViewPageTest extends TestCase {
 	private object $wpdb;
 	private EncryptionService $encryption;
 	private AuditLogger $audit_logger;
+	private array $original_post = array();
+	private ?string $original_request_method = null;
 
 	/**
 	 * @inheritDoc
@@ -42,6 +45,8 @@ class SubmissionViewPageTest extends TestCase {
 	protected function setUp(): void {
 		parent::setUp();
 		$this->original_get = $_GET;
+		$this->original_post = $_POST;
+		$this->original_request_method = $_SERVER['REQUEST_METHOD'] ?? null;
 
 		$this->wpdb         = \Mockery::mock( 'wpdb' );
 		$this->wpdb->prefix = 'wp_';
@@ -59,6 +64,12 @@ class SubmissionViewPageTest extends TestCase {
 	 */
 	protected function tearDown(): void {
 		$_GET = $this->original_get;
+		$_POST = $this->original_post;
+		if ( null === $this->original_request_method ) {
+			unset( $_SERVER['REQUEST_METHOD'] );
+		} else {
+			$_SERVER['REQUEST_METHOD'] = $this->original_request_method;
+		}
 		unset( $GLOBALS['wpdb'] );
 		parent::tearDown();
 	}
@@ -128,6 +139,8 @@ class SubmissionViewPageTest extends TestCase {
 				'email_lookup_hash'    => null,
 				'consent_locale'       => null,
 				'is_restricted'        => '0',
+				'processed_by'         => null,
+				'processed_at'         => null,
 			],
 			$overrides
 		);
@@ -178,6 +191,170 @@ class SubmissionViewPageTest extends TestCase {
 				throw new \RuntimeException( 'wp_die: ' . $captured_message );
 			}
 		);
+	}
+
+	/**
+	 * Stubs the WordPress functions needed for public render() behavior.
+	 */
+	private function stub_processing_page_render(): void {
+		$this->stub_page_functions();
+		Functions\when( 'get_current_user_id' )->justReturn( 7 );
+		Functions\when( 'user_can' )->justReturn( true );
+		Functions\when( 'current_user_can' )->justReturn( true );
+		Functions\when( 'settings_errors' )->justReturn();
+		Functions\when( 'sanitize_text_field' )->returnArg();
+		Functions\when( 'wp_nonce_url' )->alias( static fn ( string $url ): string => $url . '&_wpnonce=test' );
+		Functions\when( 'wp_nonce_field' )->alias(
+			static function ( string $action ): void {
+				echo '<input type="hidden" name="_wpnonce_action" value="' . esc_attr( $action ) . '">';
+			}
+		);
+		Functions\when( 'wp_date' )->justReturn( '11.12.2026 10:15' );
+		Functions\when( 'get_option' )->alias( static fn ( string $key ): string => 'date_format' === $key ? 'd.m.Y' : 'H:i' );
+		Functions\when( 'get_userdata' )->justReturn( null );
+		Functions\when( 'get_date_from_gmt' )->justReturn( '11.12.2026 10:15' );
+		Functions\when( 'esc_js' )->returnArg();
+	}
+
+	/**
+	 * @test
+	 */
+	public function test_render_shows_irreversible_warning_and_object_bound_nonce(): void {
+		$this->stub_processing_page_render();
+		$_GET = array( 'submission_id' => '42' );
+		$_SERVER['REQUEST_METHOD'] = 'GET';
+		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
+		$this->wpdb->shouldReceive( 'get_row' )->andReturn(
+			$this->make_submission_row( array( 'consent_timestamp' => null ) ),
+			$this->make_submission_row( array( 'consent_timestamp' => null ) ),
+			$this->make_form_row()
+		);
+		$this->wpdb->shouldReceive( 'get_results' )->andReturn( array() );
+
+		ob_start();
+		$this->make_page()->render();
+		$output = ob_get_clean();
+
+		$this->assertStringContainsString( 'Diese Markierung ist dauerhaft und kann nicht rueckgaengig gemacht werden.', $output );
+		$this->assertStringContainsString( 'Als bearbeitet markieren', $output );
+		$this->assertStringContainsString( 'dsgvo_submission_process_42', $output );
+	}
+
+	/**
+	 * @test
+	 */
+	public function test_render_escapes_processor_name_and_formats_utc_marker_time_locally(): void {
+		$this->stub_processing_page_render();
+		$_GET = array( 'submission_id' => '42' );
+		$_SERVER['REQUEST_METHOD'] = 'GET';
+		Functions\when( 'esc_html' )->alias( static fn ( $text ): string => htmlspecialchars( (string) $text, ENT_QUOTES, 'UTF-8' ) );
+		Functions\when( 'get_userdata' )->justReturn( (object) array( 'display_name' => 'Morgan <script>alert(2)</script>' ) );
+		$localized_timestamp = null;
+		Functions\when( 'get_date_from_gmt' )->alias(
+			static function ( string $utc, string $format ) use ( &$localized_timestamp ): string {
+				$localized_timestamp = array( $utc, $format );
+				return '11.12.2026 10:30';
+			}
+		);
+		$processed_row = $this->make_submission_row(
+			array(
+				'processed_by'     => '17',
+				'processed_at'     => '2026-12-11 09:30:00',
+				'consent_timestamp' => null,
+			)
+		);
+		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
+		$this->wpdb->shouldReceive( 'get_row' )->andReturn( $processed_row, $processed_row, $this->make_form_row() );
+		$this->wpdb->shouldReceive( 'get_results' )->andReturn( array() );
+
+		ob_start();
+		$this->make_page()->render();
+		$output = ob_get_clean();
+
+		$this->assertStringContainsString( 'Morgan &lt;script&gt;alert(2)&lt;/script&gt;', $output );
+		$this->assertStringNotContainsString( '<script>alert(2)</script>', $output );
+		$this->assertSame( array( '2026-12-11 09:30:00', 'd.m.Y H:i' ), $localized_timestamp );
+		$this->assertStringContainsString( '11.12.2026 10:30', $output );
+	}
+
+	/**
+	 * @test
+	 */
+	public function test_post_processing_checks_nonce_for_submission_and_shows_success(): void {
+		$this->stub_processing_page_render();
+		$_GET = array( 'submission_id' => '42' );
+		$_POST = array( 'dsgvo_mark_processed' => '1' );
+		$_SERVER['REQUEST_METHOD'] = 'POST';
+		$this->wpdb->shouldReceive( 'prepare' )->andReturnUsing( static fn ( string $sql ): string => $sql );
+		$this->wpdb->shouldReceive( 'get_row' )->andReturn(
+			$this->make_submission_row( array( 'consent_timestamp' => null ) ),
+			$this->make_submission_row( array( 'consent_timestamp' => null ) ),
+			$this->make_submission_row( array( 'processed_by' => '7', 'processed_at' => '2026-12-11 10:15:30', 'consent_timestamp' => null ) ),
+			$this->make_form_row()
+		);
+		$this->wpdb->shouldReceive( 'get_var' )->twice()->andReturn( 'InnoDB', 'InnoDB' );
+		$this->wpdb->shouldReceive( 'query' )->once()->with( 'START TRANSACTION' )->andReturn( 1 );
+		$this->wpdb->shouldReceive( 'query' )->once()->with( Mockery::on( static fn ( string $sql ): bool => str_starts_with( $sql, 'UPDATE `wp_dsgvo_submissions`' ) ) )->andReturn( 1 );
+		$this->wpdb->shouldReceive( 'query' )->once()->with( 'COMMIT' )->andReturn( 1 );
+		$this->wpdb->shouldReceive( 'get_results' )->andReturn( array() );
+		Functions\when( 'current_time' )->justReturn( '2026-12-11 10:15:30' );
+		$nonce_action = null;
+		Functions\expect( 'check_admin_referer' )
+			->once()
+			->with( 'dsgvo_submission_process_42' )
+			->andReturnUsing( static function ( string $action ) use ( &$nonce_action ): int {
+				$nonce_action = $action;
+				return 1;
+			} );
+		$this->audit_logger->shouldReceive( 'log_without_ip' )->once()->with( 7, 'processed', 42, 10, '2026-12-11 10:15:30' )->andReturn( true );
+		$notice = null;
+		Functions\when( 'add_settings_error' )->alias(
+			static function ( string $setting, string $code, string $message, string $type ) use ( &$notice ): void {
+				$notice = array( $code, $message, $type );
+			}
+		);
+
+		ob_start();
+		$this->make_page()->render();
+		ob_end_clean();
+
+		$this->assertSame( 'dsgvo_submission_process_42', $nonce_action );
+		$this->assertSame( 'submission_processed', $notice[0] );
+		$this->assertSame( 'Einsendung wurde als bearbeitet markiert.', $notice[1] );
+		$this->assertSame( 'success', $notice[2] );
+	}
+
+	/**
+	 * @test
+	 */
+	public function test_restricted_processing_failure_uses_neutral_notice(): void {
+		$this->stub_processing_page_render();
+		$_GET = array( 'submission_id' => '42' );
+		$_POST = array( 'dsgvo_mark_processed' => '1' );
+		$_SERVER['REQUEST_METHOD'] = 'POST';
+		$restricted_row = $this->make_submission_row( array( 'is_restricted' => '1', 'consent_timestamp' => null ) );
+		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
+		$this->wpdb->shouldReceive( 'get_row' )->andReturn( $restricted_row, $restricted_row, $restricted_row, $this->make_form_row() );
+		$this->wpdb->shouldReceive( 'get_var' )->twice()->andReturn( 'InnoDB', 'InnoDB' );
+		$this->wpdb->shouldReceive( 'query' )->once()->with( 'START TRANSACTION' )->andReturn( 1 );
+		$this->wpdb->shouldReceive( 'query' )->once()->with( 'ROLLBACK' )->andReturn( 1 );
+		$this->wpdb->shouldReceive( 'get_results' )->andReturn( array() );
+		Functions\when( 'check_admin_referer' )->justReturn( 1 );
+		$notice = null;
+		Functions\when( 'add_settings_error' )->alias(
+			static function ( string $setting, string $code, string $message, string $type ) use ( &$notice ): void {
+				$notice = array( $code, $message, $type );
+			}
+		);
+
+		ob_start();
+		$this->make_page()->render();
+		ob_end_clean();
+
+		$this->assertSame( 'submission_processing_failed', $notice[0] );
+		$this->assertStringContainsString( 'Die Einsendung konnte nicht als bearbeitet markiert werden.', $notice[1] );
+		$this->assertStringNotContainsString( 'Gesperrte Einsendungen koennen nicht als bearbeitet markiert werden.', $notice[1] );
+		$this->assertSame( 'error', $notice[2] );
 	}
 
 	// ==================================================================

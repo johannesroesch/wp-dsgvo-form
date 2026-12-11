@@ -55,6 +55,9 @@ final class Plugin {
 
 		// Run schema upgrades on version change (DPO-FINDING-13).
 		add_action( 'admin_init', array( Activator::class, 'maybe_upgrade' ) );
+
+		// Ensure recipient/front-end requests also see the processing columns.
+		add_action( 'init', array( Activator::class, 'maybe_migrate_submission_processing_schema' ) );
 	}
 
 	/**

@@ -239,7 +239,11 @@ wp-dsgvo-form/
 | `submitted_at` | `DATETIME DEFAULT CURRENT_TIMESTAMP` | Einsendungszeitpunkt |
 | `is_read` | `TINYINT(1) DEFAULT 0` | Gelesen-Status |
 | `is_restricted` | `TINYINT(1) DEFAULT 0` | Art. 18: Einschränkung der Verarbeitung |
+| `processed_by` | `BIGINT UNSIGNED NULL` | WordPress-User-ID der erstmaligen Bearbeitungsmarkierung |
+| `processed_at` | `DATETIME NULL` | UTC-Zeitpunkt der erstmaligen Bearbeitungsmarkierung |
 | `expires_at` | `DATETIME` | Auto-Lösch-Zeitpunkt |
+
+`processed_by` und `processed_at` sind gemeinsam entweder `NULL` oder gesetzt. Der Bearbeitungsmarker wird in der Anwendung nach dem ersten Setzen nicht zurückgenommen oder überschrieben.
 
 **Indizes:**
 - `PRIMARY (id)`, `UNIQUE (uuid)`
@@ -934,6 +938,26 @@ Registrierung **außerhalb** von `is_admin()` — die Admin Bar erscheint auch a
 | JS-Overhead | 0 KB (kein JavaScript) |
 
 Kein neuer DB-Index nötig. Globaler Admin/Supervisor-Count auf `is_read + is_restricted` ist bei typischer Plugin-Nutzung (< 50k Submissions) performant genug.
+
+---
+
+### 7.7 Irreversibler Bearbeitungsstatus einer Einsendung
+
+Der Workflow ergänzt den bisherigen Lesestatus um eine eigenständige Markierung „Bearbeitet“:
+
+- `processed_by` und `processed_at` werden serverseitig beim erstmaligen Setzen gespeichert. `processed_at` ist UTC. `is_read` bleibt ein unabhängiger Status und wird durch die Markierungsaktion nicht geändert.
+- Listen zeigen „Bearbeitet“ anstelle von „Ungelesen/Gelesen“. Eine Einschränkung nach Art. 18 bleibt ein zusätzlich sichtbarer Status und wird durch den Bearbeitungsmarker weder aufgehoben noch verändert.
+- Markieren ist nur für einen nicht eingeschränkten Datensatz zulässig. Es ist eine POST-Aktion mit einsendungsspezifischem WordPress-Nonce. Serverseitig müssen sowohl `dsgvo_form_view_submissions` als auch der konkrete Objektzugriff über `AccessControl::can_view_submission()` vorliegen. Dies umfasst Reader mit Formularzuordnung, Supervisoren und Administratoren gemäß ihren bestehenden Capabilities; es werden keine Leserechte oder Capabilities ergänzt.
+- Die Zustandsänderung erfolgt genau einmal per bedingtem Update (`processed_by IS NULL AND processed_at IS NULL`) innerhalb einer Transaktion. Eine Teilbelegung ist inkonsistent und wird fail-closed abgewiesen. Wiederholte Aufrufe bewahren Erstbenutzer und Erstzeitpunkt und erzeugen kein weiteres Audit-Ereignis.
+- Vor dem Commit wird das Audit-Ereignis `processed` mit User-, Submission- und Formular-ID sowie demselben UTC-Zeitpunkt geschrieben. Dieses Ereignis speichert weder Inhalte noch IP-Adresse. Marker und Audit-Ereignis werden gemeinsam zurückgerollt, wenn Audit-Schreiben oder Commit fehlschlägt. Für diese Transaktion müssen sowohl Submission- als auch Audit-Tabelle nachweislich InnoDB verwenden; andernfalls wird die Aktion abgewiesen. Bestehendes Audit-Logging für `view` bleibt unverändert, einschließlich seiner bisherigen IP-Erfassung.
+- Admin- und Empfänger-Detailansichten zeigen Bearbeiter und lokal formatierten Zeitpunkt. Der Anzeigename wird escaped ausgegeben; bei nicht mehr vorhandenem Benutzerkonto dient die User-ID als neutraler Fallback.
+- Marker-User-ID und -Zeitpunkt werden nicht in die bestehenden Formulardaten-CSV/JSON-Exporte oder den Einsender-Datenexport aufgenommen. Sie werden mit der Einsendung durch deren vorhandene Lösch- und Aufbewahrungspfade entfernt. Audit-Ereignisse unterliegen der bestehenden Audit-Aufbewahrung.
+
+#### 7.7.1 Bestandsmigration
+
+Beide Spalten werden im Schema für Neuinstallationen als nullable Spalten angelegt. Für Bestandsinstallationen prüft `Activator::maybe_migrate_submission_processing_schema()` unabhängig von der Plugin-Version die Spalten, ergänzt fehlende Spalten additiv, verifiziert anschließend beide und setzt erst dann die Option `wpdsgvo_processing_schema_version = 1`. Bestehende Einsendungen bleiben `NULL/NULL`. Der `init`-Hook führt diese Migration auch bei Recipient-/Frontend-Aufrufen ohne vorherigen Adminbesuch aus; der normale Admin-Upgradepfad verwendet denselben Guard. Bei Fehlern wird der Guard nicht gesetzt und ein späterer Aufruf kann die Migration erneut versuchen. Ein manueller SQL-Schritt oder eine separate Build-Migration ist nicht vorgesehen.
+
+**Compliance-Hinweis:** Die DPO-/Legal-Einordnung dieses Workflows ist advisory und ersetzt keine rechtliche Prüfung oder bestätigt für sich allein keine rechtliche Erledigung einer Einsendung.
 
 ---
 

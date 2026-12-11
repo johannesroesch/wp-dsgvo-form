@@ -249,6 +249,8 @@ class SubmissionListViewTest extends TestCase {
 						'email_lookup_hash'    => null,
 						'consent_locale'       => null,
 						'is_restricted'        => '0',
+						'processed_by'         => '11',
+						'processed_at'         => '2026-01-02 09:00:00',
 					],
 					[
 						'id'                   => '101',
@@ -261,6 +263,8 @@ class SubmissionListViewTest extends TestCase {
 						'email_lookup_hash'    => null,
 						'consent_locale'       => null,
 						'is_restricted'        => '0',
+						'processed_by'         => '12',
+						'processed_at'         => '2026-01-02 09:30:00',
 					],
 					[
 						'id'                   => '102',
@@ -274,11 +278,23 @@ class SubmissionListViewTest extends TestCase {
 						'consent_locale'       => null,
 						'is_restricted'        => '1',
 					],
+					[
+						'id'                   => '103',
+						'form_id'              => '1',
+						'submitted_at'         => '2025-12-31 10:00:00',
+						'is_read'              => '1',
+						'expires_at'           => null,
+						'consent_text_version' => null,
+						'consent_timestamp'    => null,
+						'email_lookup_hash'    => null,
+						'consent_locale'       => null,
+						'is_restricted'        => '0',
+					],
 				]
 			);
 
 		// Submission::count_by_form_ids — COUNT query for pagination.
-		$this->wpdb->shouldReceive( 'get_var' )->andReturn( '3' );
+		$this->wpdb->shouldReceive( 'get_var' )->andReturn( '4' );
 
 		Functions\when( 'wp_date' )->justReturn( '01.01.2026 10:00' );
 		Functions\when( 'get_option' )->justReturn( 'Y-m-d' );
@@ -291,9 +307,10 @@ class SubmissionListViewTest extends TestCase {
 		$this->view->render( 1 );
 		$output = ob_get_clean();
 
-		// Should show all three status types.
+		// Processed takes precedence over both unread and read; restriction stays separate.
 		$this->assertStringContainsString( 'Neu', $output );
 		$this->assertStringContainsString( 'Gelesen', $output );
+		$this->assertSame( 2, substr_count( $output, 'Bearbeitet' ) );
 		$this->assertStringContainsString( 'Gesperrt (Art. 18)', $output );
 	}
 
