@@ -208,7 +208,7 @@ src/
         │   ├── FieldList.js
         │   ├── CaptchaPreview.js
         │   └── StyleControls.js
-        └── __tests__/          # Jest-Tests
+        └── __tests__/          # Vitest-Tests
             ├── edit.test.js
             └── save.test.js
 ```
@@ -572,7 +572,9 @@ public function it_encrypts_data_with_aes_256_gcm(): void {}
 ```
 
 ```js
-// JS: describe('ComponentName') > it('should ...')
+import { describe, it } from 'vitest';
+
+// Vitest: vi.fn() and vi.mock() for mocks
 describe( 'FieldList', () => {
     it( 'should render all configured fields', () => {} );
     it( 'should call onChange when field is modified', () => {} );
@@ -583,7 +585,7 @@ describe( 'FieldList', () => {
 
 | Kategorie | Tool | Ausfuehrung | Scope |
 |-----------|------|-------------|-------|
-| Unit | PHPUnit / Jest | Schnell (<1s pro Test) | Einzelne Klasse/Funktion |
+| Unit | PHPUnit / Vitest | Schnell (<1s pro Test) | Einzelne Klasse/Funktion |
 | Integration | PHPUnit + WP Test Suite | Mittel | Service + DB/WP-API |
 | E2E | Playwright | Langsam | Vollstaendiger User-Flow |
 

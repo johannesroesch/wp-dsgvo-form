@@ -1,2 +1,2 @@
-// Style mock for Jest — SCSS/CSS imports return empty object.
-module.exports = {};
+// SCSS/CSS imports are not part of these unit-test assertions.
+export default {};

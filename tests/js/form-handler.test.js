@@ -7,13 +7,25 @@
  * @package
  */
 
+import {
+	afterEach,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	vi,
+} from 'vitest';
+
 // --- Top-level setup: load IIFE once, keep fetch mock in same scope. ---
 window.dsgvoFormHandler = {
-	restUrl: '/wp-json/dsgvo-form/v1/submit',
+	restUrl: '/wp-json/dsgvo-form/v1/configured-submit',
 	i18n: {},
 };
-global.fetch = jest.fn();
-require( '../../src/frontend/form-handler.js' );
+globalThis.fetch = vi.fn();
+beforeAll( async () => {
+	await import( '../../src/frontend/form-handler.js' );
+} );
 
 describe( 'DSGVO Form Handler', () => {
 	let form;
@@ -91,7 +103,7 @@ describe( 'DSGVO Form Handler', () => {
 	 */
 	function setupForm( options = {} ) {
 		document.body.innerHTML = createFormHtml( options );
-		global.fetch.mockReset();
+		globalThis.fetch.mockReset();
 		document.dispatchEvent( new Event( 'DOMContentLoaded' ) );
 		form = document.querySelector( '.dsgvo-form' );
 	}
@@ -113,7 +125,7 @@ describe( 'DSGVO Form Handler', () => {
 	 * @param {string} message
 	 */
 	function mockFetchSuccess( message = 'Danke!' ) {
-		global.fetch.mockResolvedValueOnce( {
+		globalThis.fetch.mockResolvedValueOnce( {
 			ok: true,
 			json: () => Promise.resolve( { message } ),
 		} );
@@ -121,7 +133,7 @@ describe( 'DSGVO Form Handler', () => {
 
 	afterEach( () => {
 		document.body.innerHTML = '';
-		global.fetch.mockReset();
+		globalThis.fetch.mockReset();
 	} );
 
 	// ------------------------------------------------------------------
@@ -349,8 +361,10 @@ describe( 'DSGVO Form Handler', () => {
 			form.dispatchEvent( new Event( 'submit', { cancelable: true } ) );
 			await new Promise( ( r ) => setTimeout( r, 0 ) );
 
-			expect( global.fetch ).toHaveBeenCalledTimes( 1 );
-			const body = JSON.parse( global.fetch.mock.calls[ 0 ][ 1 ].body );
+			expect( globalThis.fetch ).toHaveBeenCalledTimes( 1 );
+			const body = JSON.parse(
+				globalThis.fetch.mock.calls[ 0 ][ 1 ].body
+			);
 			expect( body._wpnonce ).toBe( 'nonce123' );
 			expect( body ).not.toHaveProperty( '_dsgvo_nonce' );
 		} );
@@ -362,7 +376,9 @@ describe( 'DSGVO Form Handler', () => {
 			form.dispatchEvent( new Event( 'submit', { cancelable: true } ) );
 			await new Promise( ( r ) => setTimeout( r, 0 ) );
 
-			const body = JSON.parse( global.fetch.mock.calls[ 0 ][ 1 ].body );
+			const body = JSON.parse(
+				globalThis.fetch.mock.calls[ 0 ][ 1 ].body
+			);
 			expect( body.consent_given ).toBe( true );
 			expect( body ).not.toHaveProperty( 'dsgvo_consent' );
 		} );
@@ -374,7 +390,9 @@ describe( 'DSGVO Form Handler', () => {
 			form.dispatchEvent( new Event( 'submit', { cancelable: true } ) );
 			await new Promise( ( r ) => setTimeout( r, 0 ) );
 
-			const body = JSON.parse( global.fetch.mock.calls[ 0 ][ 1 ].body );
+			const body = JSON.parse(
+				globalThis.fetch.mock.calls[ 0 ][ 1 ].body
+			);
 			expect( body.consent_locale ).toBe( 'de_DE' );
 		} );
 
@@ -385,7 +403,9 @@ describe( 'DSGVO Form Handler', () => {
 			form.dispatchEvent( new Event( 'submit', { cancelable: true } ) );
 			await new Promise( ( r ) => setTimeout( r, 0 ) );
 
-			const body = JSON.parse( global.fetch.mock.calls[ 0 ][ 1 ].body );
+			const body = JSON.parse(
+				globalThis.fetch.mock.calls[ 0 ][ 1 ].body
+			);
 			expect( body.fields ).toEqual( {
 				vorname: 'Max',
 				email: 'max@example.com',
@@ -399,7 +419,9 @@ describe( 'DSGVO Form Handler', () => {
 			form.dispatchEvent( new Event( 'submit', { cancelable: true } ) );
 			await new Promise( ( r ) => setTimeout( r, 0 ) );
 
-			const body = JSON.parse( global.fetch.mock.calls[ 0 ][ 1 ].body );
+			const body = JSON.parse(
+				globalThis.fetch.mock.calls[ 0 ][ 1 ].body
+			);
 			expect( body.fields ).not.toHaveProperty( 'dsgvo_form_id' );
 			expect( body.fields ).not.toHaveProperty( '_dsgvo_nonce' );
 			expect( body.fields ).not.toHaveProperty( 'dsgvo_consent' );
@@ -414,7 +436,9 @@ describe( 'DSGVO Form Handler', () => {
 			form.dispatchEvent( new Event( 'submit', { cancelable: true } ) );
 			await new Promise( ( r ) => setTimeout( r, 0 ) );
 
-			const body = JSON.parse( global.fetch.mock.calls[ 0 ][ 1 ].body );
+			const body = JSON.parse(
+				globalThis.fetch.mock.calls[ 0 ][ 1 ].body
+			);
 			expect( body.website_url ).toBe( '' );
 		} );
 
@@ -425,7 +449,9 @@ describe( 'DSGVO Form Handler', () => {
 			form.dispatchEvent( new Event( 'submit', { cancelable: true } ) );
 			await new Promise( ( r ) => setTimeout( r, 0 ) );
 
-			const body = JSON.parse( global.fetch.mock.calls[ 0 ][ 1 ].body );
+			const body = JSON.parse(
+				globalThis.fetch.mock.calls[ 0 ][ 1 ].body
+			);
 			expect( body.captcha_token ).toBe( 'test-captcha-token' );
 		} );
 
@@ -436,7 +462,9 @@ describe( 'DSGVO Form Handler', () => {
 			form.dispatchEvent( new Event( 'submit', { cancelable: true } ) );
 			await new Promise( ( r ) => setTimeout( r, 0 ) );
 
-			const body = JSON.parse( global.fetch.mock.calls[ 0 ][ 1 ].body );
+			const body = JSON.parse(
+				globalThis.fetch.mock.calls[ 0 ][ 1 ].body
+			);
 			expect( body.form_id ).toBe( 1 );
 		} );
 	} );
@@ -467,7 +495,9 @@ describe( 'DSGVO Form Handler', () => {
 			form.dispatchEvent( new Event( 'submit', { cancelable: true } ) );
 			await new Promise( ( r ) => setTimeout( r, 0 ) );
 
-			const body = JSON.parse( global.fetch.mock.calls[ 0 ][ 1 ].body );
+			const body = JSON.parse(
+				globalThis.fetch.mock.calls[ 0 ][ 1 ].body
+			);
 			expect( body.fields.interessen ).toEqual( [ 'Sport', 'Musik' ] );
 		} );
 	} );
@@ -485,7 +515,7 @@ describe( 'DSGVO Form Handler', () => {
 			form.dispatchEvent( new Event( 'submit', { cancelable: true } ) );
 			await new Promise( ( r ) => setTimeout( r, 0 ) );
 
-			const options = global.fetch.mock.calls[ 0 ][ 1 ];
+			const options = globalThis.fetch.mock.calls[ 0 ][ 1 ];
 			expect( options.headers[ 'Content-Type' ] ).toBe(
 				'application/json'
 			);
@@ -501,8 +531,8 @@ describe( 'DSGVO Form Handler', () => {
 			form.dispatchEvent( new Event( 'submit', { cancelable: true } ) );
 			await new Promise( ( r ) => setTimeout( r, 0 ) );
 
-			const url = global.fetch.mock.calls[ 0 ][ 0 ];
-			expect( url ).toBe( '/wp-json/dsgvo-form/v1/submit' );
+			const url = globalThis.fetch.mock.calls[ 0 ][ 0 ];
+			expect( url ).toBe( '/wp-json/dsgvo-form/v1/configured-submit' );
 		} );
 	} );
 
@@ -514,7 +544,7 @@ describe( 'DSGVO Form Handler', () => {
 		it( 'shows server field errors on specific fields', async () => {
 			setupForm( { captchaToken: 'valid' } );
 
-			global.fetch.mockResolvedValueOnce( {
+			globalThis.fetch.mockResolvedValueOnce( {
 				ok: false,
 				status: 422,
 				json: () =>
@@ -549,7 +579,7 @@ describe( 'DSGVO Form Handler', () => {
 		it( 'shows global error in status area on server error', async () => {
 			setupForm( { captchaToken: 'valid' } );
 
-			global.fetch.mockResolvedValueOnce( {
+			globalThis.fetch.mockResolvedValueOnce( {
 				ok: false,
 				status: 500,
 				json: () =>
@@ -648,7 +678,7 @@ describe( 'DSGVO Form Handler', () => {
 		it( 'disables button and shows loading text during submission', () => {
 			setupForm( { captchaToken: 'valid' } );
 			// Never-resolving promise keeps loading state active.
-			global.fetch.mockReturnValueOnce( new Promise( () => {} ) );
+			globalThis.fetch.mockReturnValueOnce( new Promise( () => {} ) );
 			fillValidForm();
 
 			form.dispatchEvent( new Event( 'submit', { cancelable: true } ) );
@@ -664,7 +694,7 @@ describe( 'DSGVO Form Handler', () => {
 
 		it( 'restores button after error response', async () => {
 			setupForm( { captchaToken: 'valid' } );
-			global.fetch.mockResolvedValueOnce( {
+			globalThis.fetch.mockResolvedValueOnce( {
 				ok: false,
 				status: 500,
 				json: () => Promise.resolve( { message: 'Server error' } ),
@@ -702,7 +732,7 @@ describe( 'DSGVO Form Handler', () => {
 
 			form.dispatchEvent( new Event( 'submit', { cancelable: true } ) );
 
-			expect( global.fetch ).not.toHaveBeenCalled();
+			expect( globalThis.fetch ).not.toHaveBeenCalled();
 		} );
 	} );
 } );

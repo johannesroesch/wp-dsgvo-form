@@ -4,6 +4,7 @@
  * @package
  */
 
+import { describe, expect, it } from 'vitest';
 import Save from '../save';
 
 describe( 'Save component', () => {

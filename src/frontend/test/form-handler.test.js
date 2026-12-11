@@ -1,3 +1,13 @@
+import {
+	afterEach,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	vi,
+} from 'vitest';
+
 /**
  * Tests for form-handler.js — Frontend Form Handler.
  *
@@ -11,6 +21,22 @@ describe( 'form-handler.js', () => {
 	let form;
 	let initHandler;
 	const originalAddEventListener = document.addEventListener.bind( document );
+	const configuredRestUrl = '/wp-json/dsgvo-form/v1/configured-submit';
+
+	beforeAll( async () => {
+		window.dsgvoFormHandler = { restUrl: configuredRestUrl, i18n: {} };
+		globalThis.fetch = vi.fn();
+		document.addEventListener = function ( event, handler, opts ) {
+			if ( event === 'DOMContentLoaded' ) {
+				initHandler = handler;
+				return;
+			}
+			return originalAddEventListener( event, handler, opts );
+		};
+
+		await import( '../form-handler.js' );
+		document.addEventListener = originalAddEventListener;
+	} );
 
 	/**
 	 * Creates a DSGVO form element in the DOM.
@@ -141,14 +167,33 @@ describe( 'form-handler.js', () => {
 	}
 
 	/**
-	 * Loads the form handler script and triggers DOM initialization.
-	 * Intercepts DOMContentLoaded to prevent listener accumulation.
+	 * Initializes the current form through the captured DOMContentLoaded handler.
 	 */
 	function loadHandler() {
-		jest.resetModules();
-		require( '../form-handler' );
 		if ( initHandler ) {
 			initHandler();
+		}
+	}
+
+	async function loadHandlerWithoutConfig() {
+		const previousConfig = window.dsgvoFormHandler;
+		let defaultInitHandler;
+		delete window.dsgvoFormHandler;
+		document.addEventListener = function ( event, handler, opts ) {
+			if ( event === 'DOMContentLoaded' ) {
+				defaultInitHandler = handler;
+				return;
+			}
+			return originalAddEventListener( event, handler, opts );
+		};
+		try {
+			await import( '../form-handler.js?default-rest-url' );
+		} finally {
+			document.addEventListener = originalAddEventListener;
+			window.dsgvoFormHandler = previousConfig;
+		}
+		if ( defaultInitHandler ) {
+			defaultInitHandler();
 		}
 	}
 
@@ -167,39 +212,28 @@ describe( 'form-handler.js', () => {
 	}
 
 	beforeEach( () => {
-		// Intercept DOMContentLoaded to prevent listener accumulation across tests.
-		document.addEventListener = function ( event, handler, opts ) {
-			if ( event === 'DOMContentLoaded' ) {
-				initHandler = handler;
-				return;
-			}
-			return originalAddEventListener( event, handler, opts );
-		};
-
 		window.dsgvoFormHandler = {
-			restUrl: '/wp-json/dsgvo-form/v1/submit',
+			restUrl: configuredRestUrl,
 			i18n: {},
 		};
 
-		global.fetch = jest.fn();
+		globalThis.fetch = vi.fn();
 	} );
 
 	afterEach( () => {
 		document.body.innerHTML = '';
-		document.addEventListener = originalAddEventListener;
 		delete window.dsgvoFormHandler;
-		initHandler = null;
 	} );
 
 	// ── buildPayload ──────────────────────────────────
 
 	describe( 'buildPayload', () => {
 		function getPayload() {
-			return JSON.parse( global.fetch.mock.calls[ 0 ][ 1 ].body );
+			return JSON.parse( globalThis.fetch.mock.calls[ 0 ][ 1 ].body );
 		}
 
 		function mockSuccessfulFetch() {
-			global.fetch.mockResolvedValue( {
+			globalThis.fetch.mockResolvedValue( {
 				ok: true,
 				json: () => Promise.resolve( { message: 'OK' } ),
 			} );
@@ -503,7 +537,7 @@ describe( 'form-handler.js', () => {
 
 			submitForm();
 
-			expect( global.fetch ).not.toHaveBeenCalled();
+			expect( globalThis.fetch ).not.toHaveBeenCalled();
 			const consent = form.querySelector( 'input[name="dsgvo_consent"]' );
 			expect( consent.getAttribute( 'aria-invalid' ) ).toBe( 'true' );
 		} );
@@ -540,7 +574,7 @@ describe( 'form-handler.js', () => {
 
 			submitForm();
 
-			expect( global.fetch ).not.toHaveBeenCalled();
+			expect( globalThis.fetch ).not.toHaveBeenCalled();
 			const captchaError = form.querySelector(
 				'.dsgvo-form__captcha .dsgvo-form__error'
 			);
@@ -559,14 +593,14 @@ describe( 'form-handler.js', () => {
 			} );
 			loadHandler();
 
-			global.fetch.mockResolvedValue( {
+			globalThis.fetch.mockResolvedValue( {
 				ok: true,
 				json: () => Promise.resolve( { message: 'OK' } ),
 			} );
 
 			submitForm();
 
-			expect( global.fetch ).toHaveBeenCalledTimes( 1 );
+			expect( globalThis.fetch ).toHaveBeenCalledTimes( 1 );
 		} );
 
 		it( 'creates error element with role=alert for CAPTCHA', () => {
@@ -597,15 +631,15 @@ describe( 'form-handler.js', () => {
 			} );
 			loadHandler();
 
-			global.fetch.mockResolvedValue( {
+			globalThis.fetch.mockResolvedValue( {
 				ok: true,
 				json: () => Promise.resolve( { message: 'OK' } ),
 			} );
 
 			submitForm();
 
-			expect( global.fetch ).toHaveBeenCalledWith(
-				'/wp-json/dsgvo-form/v1/submit',
+			expect( globalThis.fetch ).toHaveBeenCalledWith(
+				configuredRestUrl,
 				expect.objectContaining( {
 					method: 'POST',
 					credentials: 'same-origin',
@@ -622,7 +656,7 @@ describe( 'form-handler.js', () => {
 			loadHandler();
 
 			// Return a never-resolving promise to freeze in loading state.
-			global.fetch.mockReturnValue( new Promise( () => {} ) );
+			globalThis.fetch.mockReturnValue( new Promise( () => {} ) );
 
 			submitForm();
 
@@ -639,7 +673,7 @@ describe( 'form-handler.js', () => {
 			} );
 			loadHandler();
 
-			global.fetch.mockResolvedValue( {
+			globalThis.fetch.mockResolvedValue( {
 				ok: true,
 				json: () => Promise.resolve( { message: 'Vielen Dank!' } ),
 			} );
@@ -668,26 +702,24 @@ describe( 'form-handler.js', () => {
 
 			submitForm();
 
-			expect( global.fetch ).not.toHaveBeenCalled();
+			expect( globalThis.fetch ).not.toHaveBeenCalled();
 		} );
 
-		it( 'uses default restUrl when config is not set', () => {
-			delete window.dsgvoFormHandler;
-
+		it( 'uses default restUrl when config is not set', async () => {
 			createForm( {
 				fields: [ { name: 'name', value: 'Test' } ],
 				consentChecked: true,
 			} );
-			loadHandler();
+			await loadHandlerWithoutConfig();
 
-			global.fetch.mockResolvedValue( {
+			globalThis.fetch.mockResolvedValue( {
 				ok: true,
 				json: () => Promise.resolve( { message: 'OK' } ),
 			} );
 
 			submitForm();
 
-			expect( global.fetch ).toHaveBeenCalledWith(
+			expect( globalThis.fetch ).toHaveBeenCalledWith(
 				'/wp-json/dsgvo-form/v1/submit',
 				expect.any( Object )
 			);
@@ -704,7 +736,7 @@ describe( 'form-handler.js', () => {
 			} );
 			loadHandler();
 
-			global.fetch.mockResolvedValue( {
+			globalThis.fetch.mockResolvedValue( {
 				ok: false,
 				status: 422,
 				json: () =>
@@ -731,7 +763,7 @@ describe( 'form-handler.js', () => {
 			} );
 			loadHandler();
 
-			global.fetch.mockResolvedValue( {
+			globalThis.fetch.mockResolvedValue( {
 				ok: false,
 				status: 422,
 				json: () =>
@@ -761,7 +793,7 @@ describe( 'form-handler.js', () => {
 			} );
 			loadHandler();
 
-			global.fetch.mockResolvedValue( {
+			globalThis.fetch.mockResolvedValue( {
 				ok: true,
 				json: () =>
 					Promise.reject( new TypeError( 'Failed to parse' ) ),
@@ -784,7 +816,7 @@ describe( 'form-handler.js', () => {
 			} );
 			loadHandler();
 
-			global.fetch.mockResolvedValue( {
+			globalThis.fetch.mockResolvedValue( {
 				ok: false,
 				status: 500,
 				json: () => Promise.resolve( { message: 'Server Error' } ),

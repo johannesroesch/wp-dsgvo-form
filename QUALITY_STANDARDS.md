@@ -149,7 +149,7 @@
 
 ### Test-Frameworks
 - **PHP**: PHPUnit + WordPress Test Suite (`wp-phpunit`)
-- **JavaScript**: Jest + `@testing-library/react`
+- **JavaScript**: Vitest + `@testing-library/react`; `vi` for mocks
 - **E2E**: Playwright (oder wp-e2e falls passender)
 
 ### Test-Regeln
@@ -441,7 +441,7 @@ Jeder PR muss vor dem Merge diese Checkliste erfüllen:
 | ESLint | JS/React Linting | `.eslintrc.json` |
 | Prettier | Code-Formatierung JS | `.prettierrc` |
 | PHPUnit | PHP Unit/Integration Tests | `phpunit.xml.dist` |
-| Jest | JS Unit Tests | `jest.config.js` |
+| Vitest | JS Unit Tests | `vitest.config.mjs` |
 | Playwright | E2E Tests | `playwright.config.ts` |
 | Composer Scripts | Lint/Test-Shortcuts | `composer.json` |
 
