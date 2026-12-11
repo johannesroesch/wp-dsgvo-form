@@ -15,6 +15,7 @@ namespace WpDsgvoForm\Tests\Unit\Admin;
 use WpDsgvoForm\Admin\SubmissionListTable;
 use WpDsgvoForm\Api\SubmissionDeleter;
 use WpDsgvoForm\Audit\AuditLogger;
+use WpDsgvoForm\Models\Submission;
 use WpDsgvoForm\Tests\TestCase;
 use Brain\Monkey\Functions;
 use Mockery;
@@ -50,6 +51,10 @@ class SubmissionListTableTest extends TestCase {
 					return $text;
 				},
 				'esc_html__' => function ( string $text, string $domain = '' ): string {
+					return $text;
+				},
+				'esc_attr__' => function ( string $text, string $domain = '' ): string {
+					$this->assertSame( 'wp-dsgvo-form', $domain );
 					return $text;
 				},
 				'__'         => function ( string $text, string $domain = '' ): string {
@@ -116,6 +121,27 @@ class SubmissionListTableTest extends TestCase {
 			],
 			$overrides
 		);
+	}
+
+	/**
+	 * @test
+	 */
+	public function test_processed_status_precedes_read_state_and_keeps_restriction_separate(): void {
+		$table      = $this->create_table();
+		$submission = new Submission();
+		$submission->processed_by = 17;
+		$submission->processed_at = '2026-12-11 09:30:00';
+		$submission->is_read       = false;
+		$submission->is_restricted = true;
+
+		$method = new \ReflectionMethod( SubmissionListTable::class, 'column_is_read' );
+		$method->setAccessible( true );
+		$output = $method->invoke( $table, $submission );
+
+		$this->assertStringContainsString( 'Bearbeitet', $output );
+		$this->assertStringContainsString( 'Gesperrt (Art. 18)', $output );
+		$this->assertStringNotContainsString( 'Ungelesen', $output );
+		$this->assertStringNotContainsString( 'Gelesen', $output );
 	}
 
 	/**
