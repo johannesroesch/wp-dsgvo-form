@@ -14,10 +14,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        wp-version: ['7.0', '6.9', '6.8', '6.7']
+        wp-version: ['7.2', '7.1', '7.0', '6.9', '6.8', '6.7']
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Pin wp-env to selected WordPress release
+        run: |
+          printf '{ "core": "WordPress/WordPress#%s" }\n' "$WP_VERSION" > "$GITHUB_WORKSPACE/.wp-env.override.json"
+        env:
+          WP_VERSION: ${{ matrix.wp-version }}
 
       - uses: actions/setup-node@v4
         with:
@@ -34,5 +40,5 @@ jobs:
           build-dir: './'
           wp-version: ${{ matrix.wp-version }}
           exclude-directories: 'node_modules,vendor,tests,build,.github,bin'
-          exclude-files: '.env.example,.eslintrc.js,.browserslistrc,.gitleaks.toml,.gitignore,eslint.config.js,phpstan-bootstrap.php,phpstan.neon,composer.json,composer.lock,package.json,package-lock.json'
+          exclude-files: '.env.example,.wp-env.override.json,.eslintrc.js,.browserslistrc,.gitleaks.toml,.gitignore,eslint.config.js,phpstan-bootstrap.php,phpstan.neon,composer.json,composer.lock,package.json,package-lock.json'
           ignore-warnings: 'false'

@@ -379,6 +379,97 @@ class ActivatorTest extends TestCase {
 
 	/**
 	 * @test
+	 * @dataProvider invalid_schema_inspection_results
+	 *
+	 * @param mixed $result Result of SHOW COLUMNS.
+	 */
+	public function test_initial_schema_inspection_failure_does_not_set_migration_guard( $result ): void {
+		$wpdb            = Mockery::mock( 'wpdb' );
+		$wpdb->prefix    = 'wp_';
+		$GLOBALS['wpdb'] = $wpdb;
+
+		Functions\expect( 'get_option' )
+			->once()
+			->with( 'wpdsgvo_processing_schema_version', '0' )
+			->andReturn( '0' );
+		$wpdb->shouldReceive( 'get_results' )
+			->once()
+			->with( 'SHOW COLUMNS FROM `wp_dsgvo_submissions`', ARRAY_A )
+			->andReturn( $result );
+		$wpdb->shouldNotReceive( 'query' );
+		Functions\expect( 'update_option' )->never();
+
+		Activator::maybe_migrate_submission_processing_schema();
+	}
+
+	/**
+	 * @test
+	 * @dataProvider invalid_schema_inspection_results
+	 *
+	 * @param mixed $result Result of the verification SHOW COLUMNS.
+	 */
+	public function test_post_alter_schema_inspection_failure_does_not_set_migration_guard( $result ): void {
+		$wpdb            = Mockery::mock( 'wpdb' );
+		$wpdb->prefix    = 'wp_';
+		$GLOBALS['wpdb'] = $wpdb;
+
+		Functions\expect( 'get_option' )
+			->once()
+			->with( 'wpdsgvo_processing_schema_version', '0' )
+			->andReturn( '0' );
+		$existing_columns = array_map(
+			static fn ( string $name ): array => array( 'Field' => $name ),
+			array( 'id', 'is_restricted' )
+		);
+		$wpdb->shouldReceive( 'get_results' )->twice()->andReturn( $existing_columns, $result );
+		$wpdb->shouldReceive( 'query' )
+			->once()
+			->with( Mockery::type( 'string' ) )
+			->andReturn( 0 );
+		Functions\expect( 'update_option' )->never();
+
+		Activator::maybe_migrate_submission_processing_schema();
+	}
+
+	/**
+	 * @return array<string, array{mixed}>
+	 */
+	public static function invalid_schema_inspection_results(): array {
+		return array(
+			'null result'  => array( null ),
+			'false result' => array( false ),
+		);
+	}
+
+	/**
+	 * @test
+	 * A complete schema succeeds without ALTER and records the migration guard.
+	 */
+	public function test_complete_schema_without_changes_sets_migration_guard(): void {
+		$wpdb            = Mockery::mock( 'wpdb' );
+		$wpdb->prefix    = 'wp_';
+		$GLOBALS['wpdb'] = $wpdb;
+
+		Functions\expect( 'get_option' )
+			->once()
+			->with( 'wpdsgvo_processing_schema_version', '0' )
+			->andReturn( '0' );
+		$complete_columns = array_map(
+			static fn ( string $name ): array => array( 'Field' => $name ),
+			array( 'id', 'is_restricted', 'processed_by', 'processed_at' )
+		);
+		$wpdb->shouldReceive( 'get_results' )->twice()->andReturn( $complete_columns, $complete_columns );
+		$wpdb->shouldNotReceive( 'query' );
+		Functions\expect( 'update_option' )
+			->once()
+			->with( 'wpdsgvo_processing_schema_version', '1' )
+			->andReturn( true );
+
+		Activator::maybe_migrate_submission_processing_schema();
+	}
+
+	/**
+	 * @test
 	 */
 	public function test_forms_table_has_consent_versioning(): void {
 		$this->stub_activation_deps( array( 'dbDelta' ) );

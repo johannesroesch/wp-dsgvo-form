@@ -63,19 +63,15 @@ class SubmissionProcessingService {
 			throw new \RuntimeException( 'Could not start submission processing transaction.' );
 		}
 
-		$transaction_started = true;
 		try {
 			$result = $this->process_locked_submission( $submission_table, $submission_id, $user_id );
 			if ( false === $wpdb->query( 'COMMIT' ) ) {
 				throw new \RuntimeException( 'Could not commit submission processing transaction.' );
 			}
 
-			$transaction_started = false;
 			return $result;
 		} catch ( \Throwable $error ) {
-			if ( $transaction_started ) {
-				$wpdb->query( 'ROLLBACK' );
-			}
+			$wpdb->query( 'ROLLBACK' );
 
 			if ( $error instanceof \RuntimeException ) {
 				throw $error;

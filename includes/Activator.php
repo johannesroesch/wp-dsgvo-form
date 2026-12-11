@@ -84,7 +84,7 @@ class Activator {
 		$table = $wpdb->prefix . 'dsgvo_submissions';
 
 		$columns = $wpdb->get_results( "SHOW COLUMNS FROM `{$table}`", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Trusted table name from the WordPress prefix.
-		if ( ! is_array( $columns ) || '' !== $wpdb->last_error ) {
+		if ( ! is_array( $columns ) ) {
 			return;
 		}
 
@@ -104,7 +104,7 @@ class Activator {
 		}
 
 		$columns = $wpdb->get_results( "SHOW COLUMNS FROM `{$table}`", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Trusted table name from the WordPress prefix.
-		if ( ! is_array( $columns ) || '' !== $wpdb->last_error ) {
+		if ( ! is_array( $columns ) ) {
 			return;
 		}
 

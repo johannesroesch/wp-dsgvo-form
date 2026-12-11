@@ -349,18 +349,31 @@ class SubmissionProcessingServiceTest extends TestCase {
 
 	/**
 	 * @test
+	 * @dataProvider failed_marker_update_results
+	 *
+	 * @param int|false $update_result
 	 */
-	public function test_update_failure_rolls_back_and_does_not_audit(): void {
+	public function test_update_failure_rolls_back_and_does_not_audit( $update_result ): void {
 		$this->expect_engine_checks_and_row( $this->make_row() );
 		$this->wpdb->shouldReceive( 'query' )->once()->with( 'START TRANSACTION' )->andReturn( 1 );
 		$this->wpdb->shouldReceive( 'query' )
 			->once()
 			->with( Mockery::on( static fn ( string $sql ): bool => str_starts_with( $sql, 'UPDATE `wp_dsgvo_submissions`' ) ) )
-			->andReturn( 0 );
+			->andReturn( $update_result );
 		$this->wpdb->shouldReceive( 'query' )->once()->with( 'ROLLBACK' )->andReturn( 1 );
 
 		$this->expectException( \RuntimeException::class );
 		$this->service()->mark_processed( 42, 9 );
+	}
+
+	/**
+	 * @return array<string, array{int|false}>
+	 */
+	public static function failed_marker_update_results(): array {
+		return array(
+			'database query error' => array( false ),
+			'no row updated'       => array( 0 ),
+		);
 	}
 
 	/**
