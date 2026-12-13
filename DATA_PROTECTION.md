@@ -3,7 +3,7 @@
 **Status:** VERBINDLICH — Alle Findings MUESSEN vor dem Release umgesetzt sein.
 **Erstellt:** 2026-04-17 | **Autor:** dpo (Datenschutzbeauftragter)
 **Abhaengigkeiten:** SECURITY_REQUIREMENTS.md, ARCHITECTURE.md
-**Review:** v1.6 — Update DPO-FINDING-10 (CAPTCHA lokal gebundelt, v1.0.6)
+**Review:** v1.7 — DPO-FINDING-14/-15 gegen Main 1.4.0 geprueft; nur technische Statusaktualisierung, keine Rechtsfreigabe.
 
 ---
 
@@ -203,26 +203,19 @@ Die primaere Rechtsgrundlage fuer Formular-Einsendungen ist die **Einwilligung**
 > Bei Aenderung des Einwilligungstexts durch den Admin MUSS die vorherige Version archiviert werden. Bestehende Einsendungen beziehen sich auf die zum Zeitpunkt der Einsendung gueltige Version. **Anforderung:** Versionierte Speicherung des Einwilligungstexts (Version-ID + Locale + Text + Gueltig-ab-Datum). Durch i18n erweitert: Pro Sprache eigene Versionshistorie.
 > **Status (v1.5):** IMPLEMENTIERT — ConsentVersion-Model (includes/Models/ConsentVersion.php) mit immutablen Versionen pro form_id + locale. Neue Version bei jeder Aenderung. ConsentManagementPage in Admin-UI.
 
-> **[DPO-FINDING-14] HOCH — Consent-Version Race Condition (Art. 7 Abs. 1):**
-> **Entdeckt:** v1.0.3 DPO-Vollreview.
-> `form-handler.js` (Zeile 26) listet `dsgvo_consent_version` in der Konstante `SYSTEM_FIELDS`, wodurch es aus `collectFields()` und `buildPayload()` ausgeschlossen wird. Das Hidden-Input-Feld, das `FormBlock.php` (Zeile 421) rendert (`<input type="hidden" name="dsgvo_consent_version" value="...">`), wird daher NICHT an den Server gesendet.
-> Der Server bestimmt `consent_version_id` eigenstaendig zum Submit-Zeitpunkt via `ConsentVersion::get_current_version($form_id, $locale)` in `SubmitEndpoint::verify_consent()`.
+> **[DPO-FINDING-14] HOCH — Consent-Version Race Condition (historischer Befund, Art. 7 Abs. 1):**
+> **Entdeckt:** v1.0.3 DPO-Vollreview. Damals wurde beim Submit die aktuelle Consent-Version ermittelt, statt die beim Rendern angezeigte Version zu uebermitteln.
 >
-> **Problem:** Zwischen Formular-Rendering und Formular-Absendung kann ein Admin den Einwilligungstext aendern. In diesem Fall wuerde der Server die **neue** Version speichern, obwohl der Einsender die **alte** Version im Browser gesehen hat. Dies bricht die Nachweiskette nach Art. 7 Abs. 1 DSGVO (Nachweis, welchen Text der Betroffene akzeptiert hat).
+> **Status (Main 1.4.0, gegen aktuellen Quellcode geprueft): TECHNISCH BEHOBEN.** `FormBlock::render_consent_checkbox()` rendert die versionierte Hidden-ID (`includes/Block/FormBlock.php:416`). `form-handler.js::buildPayload()` uebernimmt sie als `consent_version_id`; JSON- und Datei-Submissions senden diesen Wert (`src/frontend/form-handler.js:509-533, 621-631`). `SubmitEndpoint::verify_consent()` weist eine fehlende oder unbekannte Version zurueck und prueft, dass die Version zum Formular und zur Locale gehoert (`includes/Api/SubmitEndpoint.php:355-400`). Gespeichert wird die validierte Version, nicht die zum Submit-Zeitpunkt neueste Version. Eine nicht mehr vorhandene Version fuehrt zu HTTP 409.
 >
-> **Fix:** `form-handler.js` MUSS `dsgvo_consent_version` aus `SYSTEM_FIELDS` entfernen und das Hidden-Input-Feld regulaer in den Payload aufnehmen. `SubmitEndpoint` MUSS die vom Client gesendete `consent_version_id` verwenden und gegen die DB validieren (existiert, gehoert zum richtigen Formular + Locale). Wenn die Version nicht mehr existiert: 409 Conflict → Benutzer muss Formular neu laden.
->
-> **Release-Blocker:** JA — Art. 7 Abs. 1 DSGVO.
+> Diese Statusaenderung bestaetigt nur die technische Behebung dieses Findings; sie ist keine pauschale DSGVO- oder Rechtsfreigabe.
 
-> **[DPO-FINDING-15] HOCH — Consent-Locale Client-Seitig (Art. 7 Abs. 1):**
-> **Entdeckt:** v1.0.3 DPO-Vollreview.
-> `consent_locale` wird aus `form.dataset.locale` (client-seitig) gelesen und im Payload an den Server gesendet. Theoretisch kann ein Angreifer den Locale-Wert manipulieren.
+> **[DPO-FINDING-15] HOCH — Consent-Locale Client-seitig (historischer Befund, Art. 7 Abs. 1):**
+> **Entdeckt:** v1.0.3 DPO-Vollreview. Die Locale wird vom Frontend uebermittelt und ist daher zunaechst nicht vertrauenswuerdig.
 >
-> **Mitigierung:** Wenn DPO-FINDING-14 behoben ist (Client sendet consent_version_id), ist die consent_version_id der autoritaive Anker — die Locale ist in der ConsentVersion-Tabelle eindeutig mit der Version verknuepft. Der Server SOLL die Locale aus der ConsentVersion ableiten, nicht dem Client-Wert vertrauen.
+> **Status (Main 1.4.0, gegen aktuellen Quellcode geprueft): TECHNISCH BEHOBEN DURCH VALIDIERUNG.** `SubmitEndpoint::verify_consent()` validiert das Locale-Format und die Supported-Locale-Whitelist und verlangt anschliessend eine exakte Uebereinstimmung mit `ConsentVersion::locale` (`includes/Api/SubmitEndpoint.php:324-352, 387-400`). Eine abweichende Client-Locale wird abgewiesen; der gespeicherte Wert ist damit an die validierte ConsentVersion gebunden. Der Code speichert den nach Gleichheitspruefung validierten Request-Wert, statt ihn direkt aus dem Datensatz zu kopieren.
 >
-> **Fix:** Bei der Behebung von DPO-FINDING-14 sicherstellen, dass `SubmitEndpoint` die `consent_locale` aus der validierten ConsentVersion-Zeile extrahiert, nicht aus dem Client-Payload.
->
-> **Release-Blocker:** JA — in Kombination mit DPO-FINDING-14 (ein Fix behebt beide).
+> Diese Statusaenderung bestaetigt nur die technische Behebung dieses Findings; sie ist keine pauschale DSGVO- oder Rechtsfreigabe.
 
 ### 4.2 Berechtigtes Interesse (Art. 6 Abs. 1 lit. f DSGVO)
 
@@ -549,17 +542,15 @@ Das Plugin unterstuetzt DSGVO-Konformitaet, aber die Verantwortung liegt beim Pl
 | DPO-FINDING-11 | EMPFEHLUNG | 9.2 | Key-Rotation: KEK-Rotation via DEK-Re-Encryption (Incident-Response-Prozess) | Aktualisiert (v1.3) |
 | DPO-FINDING-12 | EMPFEHLUNG | 10.2 | DSFA-Hinweis fuer Plugin-Nutzer | Offen |
 | DPO-FINDING-13 | KRITISCH | 4.1a | Einwilligungstext-Uebersetzung: Fail-Closed bei fehlender Sprache, consent_locale | Geloest (v1.0.3 — FormBlock Fail-Closed + consent_locale implementiert) |
-| **DPO-FINDING-14** | **HOCH** | **4.1** | **Consent-Version Race Condition: form-handler.js sendet consent_version_id nicht** | **RELEASE-BLOCKER** |
-| **DPO-FINDING-15** | **HOCH** | **4.1a** | **Consent-Locale client-seitig: Server soll Locale aus ConsentVersion ableiten** | **RELEASE-BLOCKER (mit DPO-FINDING-14 behebbar)** |
+| DPO-FINDING-14 | HOCH | 4.1 | Consent-Version Race Condition | Technisch behoben in Main 1.4.0; siehe Abschnitt 4.1 |
+| DPO-FINDING-15 | HOCH | 4.1a | Consent-Locale client-seitig | Technisch durch Abgleich mit ConsentVersion validiert in Main 1.4.0; siehe Abschnitt 4.1a |
 | DPO-FINDING-16 | MITTEL | 5.3 | role_justification nur fuer Supervisoren — sollte auch fuer Reader gelten | Offen |
 | DPO-FINDING-17 | MITTEL | 3.2 | Audit-Log Deduplizierung: identische Eintraege innerhalb 60 Sek. vermeiden | Offen |
 | DPO-FINDING-18 | NIEDRIG | 1.2 | Settings-UX "0 = unbegrenzt" widersprueht Code-Validierung (min 1 Tag) | Offen |
 
 ### 13.2 Priorisierung
 
-**RELEASE-BLOCKER (HOCH — MUESSEN vor Release behoben sein):**
-1. **DPO-FINDING-14** — Consent-Version Race Condition (form-handler.js + SubmitEndpoint)
-2. **DPO-FINDING-15** — Consent-Locale aus ConsentVersion ableiten (in einem Fix mit DPO-FINDING-14)
+**Fruehere RELEASE-BLOCKER DPO-FINDING-14/-15:** Beide Findings sind im aktuellen Main-Quellcode technisch behoben (siehe Abschnitte 4.1/4.1a und 13.3). Das ist keine Gesamtfreigabe; andere offene Findings und die separate Post-Build-Pruefung bleiben davon unberuehrt.
 
 **Vor Release SOLLEN umgesetzt sein (WARNUNG):**
 3. DPO-FINDING-02 — Art. 9-Hinweis
@@ -584,7 +575,9 @@ Das Plugin unterstuetzt DSGVO-Konformitaet, aber die Verantwortung liegt beim Pl
 - **DPO-FINDING-09:** is_restricted Flag implementiert. DPO-BEDINGUNG-1: Eingeschraenkte Submissions werden fuer Reader NICHT entschluesselt (SubmissionDetailView). DPO-BEDINGUNG-2: Nur Supervisor/Admin kann Einschraenkung aufheben (SubmissionViewPage).
 - **DPO-FINDING-10 (geloest v1.0.6):** CAPTCHA-Script lokal gebundelt (`public/js/captcha.min.js`, 16.6 KB). Kein externer Script-Request beim Seitenaufruf. IP nur bei aktiver CAPTCHA-Interaktion uebertragen. Server-zu-Server-Verifikation mit Bearer-Auth, nur `verification_token` im Body (SEC-CAP-08). SRI automatisch generiert.
 - **DPO-FINDING-11:** Aktualisiert (v1.3): KEK-Rotation erfordert nur DEK-Re-Encryption, nicht Full-Re-Encryption aller Submissions.
-- **DPO-FINDING-13:** FormBlock::render() erzwingt Fail-Closed bei fehlender ConsentVersion fuer aktuelle Locale. consent_locale + consent_version_id werden in Submission gespeichert. ABER: Race-Condition entdeckt (→ DPO-FINDING-14).
+- **DPO-FINDING-13:** FormBlock::render() erzwingt Fail-Closed bei fehlender ConsentVersion fuer die aktuelle Locale. `consent_locale` und `consent_version_id` werden in Submission gespeichert.
+- **DPO-FINDING-14:** In Main 1.4.0 technisch behoben: Die beim Rendern ausgegebene Consent-Version wird uebermittelt und serverseitig gegen Existenz, Formular und Locale validiert, bevor genau diese Version gespeichert wird.
+- **DPO-FINDING-15:** In Main 1.4.0 technisch behoben: Die clientseitige Locale wird nur akzeptiert, wenn sie exakt mit der Locale der validierten ConsentVersion uebereinstimmt.
 
 ---
 
@@ -599,3 +592,5 @@ Das Plugin unterstuetzt DSGVO-Konformitaet, aber die Verantwortung liegt beim Pl
 | 1.4 | 2026-04-17 | i18n/Mehrsprachigkeit: CONSENT-I18N-01 bis 05 (Sprachkongruenz, Fail-Closed, sprachspezifische Versionierung, Locale in Submission, sprachspezifischer Datenschutzerklaerung-Link). DPO-FINDING-13 (KRITISCH) und DPO-FINDING-04 erweitert. Konstantenname korrigiert auf DSGVO_FORM_ENCRYPTION_KEY. |
 | 1.5 | 2026-04-17 | **Vollstaendiges DPO-Review nach v1.0.3 Build.** Alle 35+ PHP-Dateien und Frontend-JS analysiert. 5 neue Findings: DPO-FINDING-14 (HOCH, Consent Race Condition), DPO-FINDING-15 (HOCH, Locale Client-seitig), DPO-FINDING-16 (MITTEL, role_justification), DPO-FINDING-17 (MITTEL, Audit Dedup), DPO-FINDING-18 (NIEDRIG, Settings UX). Status-Updates: DPO-FINDING-01/03/04/06/09/13 als geloest/teilweise geloest markiert. Neue Release-Blocker: DPO-FINDING-14 + 15 (Art. 7 Abs. 1). |
 | 1.6 | 2026-04-17 | **DPO-FINDING-10 vollstaendig geloest (v1.0.6).** CAPTCHA-Script lokal gebundelt (public/js/captcha.min.js, 16.6 KB), kein externer HTTP-Request beim Seitenaufruf. IP nur bei aktiver CAPTCHA-Interaktion uebertragen. Bearer-Token-Authentifizierung bei Server-zu-Server-Verifikation. Datenfluss-Tabelle §8.1 aktualisiert. Vergleichstabelle §8.3 aktualisiert. |
+| 1.7 | 2026-12-13 | DPO-FINDING-14/-15 gegen Main 1.4.0 geprueft und technisch behoben markiert; keine pauschale rechtliche Freigabe. |
+| 1.7 | 2026-12-13 | DPO-FINDING-14/-15 gegen Main 1.4.0 geprueft und technisch behoben markiert; keine pauschale rechtliche Freigabe. |

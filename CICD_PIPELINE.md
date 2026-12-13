@@ -32,6 +32,7 @@ Vollständige GitHub Actions CI/CD-Pipeline für das wp-dsgvo-form WordPress-Plu
 | Release | ❌ | ❌ | ✅ | ❌ |
 | Dependency Review | ❌ | ✅ | ❌ | ❌ |
 | Scheduled Security | ❌ | ❌ | ❌ | Täglich 03:00 UTC |
+| WordPress Plugin Check | ✅ | ✅ | ❌ | ❌ |
 
 ### Expert-Input-Quellen
 
@@ -604,72 +605,19 @@ jobs:
 
 ---
 
-## 4. Release Workflow
+## 4. Release Workflow — Zielablauf 1.4.0
 
 **Datei:** `.github/workflows/release.yml`  
 **Trigger:** Tag-Push (`v*.*.*`)
 
-```yaml
-name: Release
-on:
-  push:
-    tags: ['v*.*.*']
+**Scope dieses Draft-PRs:** `.github/workflows/release.yml` ist ausdrücklich ausgenommen und wird separat vom Release-Workflow-Owner nach Review eingebracht. Auf dem unveränderten `main` löst ein Tag-Push noch den bisherigen Ablauf aus, der ein nicht als Draft markiertes GitHub Release erstellt. Deshalb keinen Release-Tag auf Basis dieses Draft-PRs erstellen.
 
-jobs:
-  release:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+Der architekturfreigegebene Zielablauf für den separaten Folgecommit hat keinen `workflow_dispatch`-Trigger und läuft in zwei getrennten Jobs:
 
-      - uses: shivammathur/setup-php@v2
-        with:
-          php-version: '8.2'
+1. **Build und Gate (`contents: read`)** — installiert npm-Abhängigkeiten mit `npm ci --ignore-scripts`, führt den Release-Guard aus und baut erst nach erfolgreicher Prüfung das Produktions-ZIP. Der Guard verlangt einen annotierten `vX.Y.Z`-Tag, der exakt auf einen Commit in `main` zeigt, übereinstimmende Versionen im Plugin-Header und in `WPDSGVO_VERSION` sowie einen gemergten `release/<version>`-PR mit genau diesem Merge-Commit. Er prüft außerdem die Check-Runs dieses Commits: erforderlich sind Build Verification, PHPStan, Plugin Check für WordPress 6.8–7.2 und SonarCloud. Laufende/fehlgeschlagene Checks blockieren; der eigene Release-Run wird nur anhand seiner Run-ID ausgeschlossen. Legacy-Status ohne Einträge gelten nicht als fehlgeschlagen. Die einzige nicht-grüne Ausnahme ist der eng verifizierte Dependabot-Updatejob mit passendem Event und Workflow-Pfad.
+2. **Draft-Erstellung (`contents: write`, `actions: read`)** — lädt ZIP, SHA-256 und Entwurfsnotizen als Artefakt, prüft ZIP/Checksumme/Version, verweigert ein bereits vorhandenes GitHub Release und erstellt ein GitHub Release mit `draft: true`.
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.15.0'
-          cache: 'npm'
-
-      - name: Extract version from tag
-        id: version
-        run: echo "version=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
-
-      - name: Build release
-        run: bin/build-release.sh --version ${{ steps.version.outputs.version }} --skip-install
-
-      - name: Verify ZIP
-        run: |
-          test -f wp-dsgvo-form.zip || exit 1
-          echo "ZIP size: $(du -h wp-dsgvo-form.zip | cut -f1)"
-          echo "Files: $(unzip -l wp-dsgvo-form.zip | tail -1)"
-
-      - name: Generate SHA256 checksum (SEC-SOLL)
-        run: |
-          sha256sum wp-dsgvo-form.zip > wp-dsgvo-form.zip.sha256
-          echo "Checksum: $(cat wp-dsgvo-form.zip.sha256)"
-
-      - name: Generate changelog
-        run: |
-          PREV_TAG=$(git tag --sort=-version:refname | head -2 | tail -1)
-          echo "## Changes since ${PREV_TAG}" > CHANGELOG.md
-          git log ${PREV_TAG}..HEAD --pretty=format:"- %s" >> CHANGELOG.md
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            wp-dsgvo-form.zip
-            wp-dsgvo-form.zip.sha256
-          body_path: CHANGELOG.md
-          draft: false
-          prerelease: ${{ contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}
-          generate_release_notes: true
-```
+Für 1.4.0 ist der spätere Ablauf: Release-PR `release/1.4.0` erst nach Review und grüner CI mergen; danach den annotierten Tag `v1.4.0` auf genau diesem verifizierten Merge-Commit setzen. Der separate Folgecommit muss vor jedem Tag im Zielbranch vorhanden und geprüft sein. Der Tag startet dann den Guard-/Build-/Draft-Prozess. **Es gibt keine automatische Veröffentlichung:** Nach vollständigem Expert- und Artefakt-Review ist eine separate Nutzeraktion erforderlich; der Workflow hebt keinen funktionalen Core-5-Veto auf.
 
 **Ergänzungen:**
 - SHA256-Checksumme als Release-Asset (Security-Expert SEC-SOLL)
@@ -680,24 +628,13 @@ jobs:
 
 ## 5. Zusätzliche Workflows
 
-### 5.1 WordPress Plugin Checker (PR-only, informativ)
+### 5.1 WordPress Plugin Check (Push/PR)
 
-```yaml
-wp-plugin-check:
-  runs-on: ubuntu-latest
-  timeout-minutes: 10
-  # Nicht als Required Check (Security-Expert Empfehlung)
-  continue-on-error: true
-  steps:
-    - uses: actions/checkout@v4
-    - uses: WordPress/plugin-check-action@v1
-      with:
-        build-dir: '.'
-        wp-version: 'latest'
-        categories: |
-          plugin_repo
-          security
-```
+**Datei:** `.github/workflows/plugin-check.yml`
+**Trigger:** Push auf `main` und Pull Requests
+**WordPress-Core-Matrix:** 6.8, 6.9, 7.0, 7.1, 7.2
+
+Die Matrix schreibt für jede Version einen `.wp-env.override.json`, verwendet Node.js `24.15.0`, führt `npm ci` und `npm run build` aus und startet danach den auf einen Commit-SHA gepinnten `WordPress/plugin-check-action`. Der Job prüft zusätzlich, dass `wp-env` tatsächlich die ausgewählte Core-Version geladen hat, und validiert den Plugin-Check-Bericht. Ein leeres Ergebnis gilt nur nach erfolgreichem Action-Lauf als gültiger No-Findings-Bericht; ungültige oder fehlende Berichte lassen den Job fehlschlagen. Der Job hat kein `continue-on-error`.
 
 ### 5.2 Stale PR Cleanup
 

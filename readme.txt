@@ -1,37 +1,38 @@
 === WP DSGVO Form ===
 Contributors: johannesroesch
 Tags: gdpr, contact form, encryption, privacy
-Requires at least: 6.0
-Tested up to: 7.0
+Requires at least: 6.8
+Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 1.3.0
+Stable tag: 1.4.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-GDPR-compliant contact form plugin with AES-256 encrypted data storage.
+GDPR-compliant contact form plugin with AES-256-GCM encryption of submitted form payloads.
 
 == Description ==
 
-WP DSGVO Form is a WordPress plugin for GDPR-compliant contact forms. All submissions are stored AES-256-GCM encrypted in the database.
+WP DSGVO Form is a WordPress plugin for GDPR-compliant contact forms. Form payloads are stored AES-256-GCM encrypted in the database; technical metadata such as IDs, timestamps, and status is not encrypted.
 
 **Main Features:**
 
-* AES-256-GCM encryption of all form data
+* AES-256-GCM encryption of submitted form payloads
 * Configurable form builder in the admin UI
 * Gutenberg block for easy embedding
 * CAPTCHA integration (self-hosted service)
 * Consent texts with versioning (Art. 7 GDPR)
-* Automatic data deletion after configurable retention period
+* Automatic expiry-based deletion of non-restricted submissions; Art. 18 restricted submissions are excluded
 * Recipient login with custom roles (Reader, Supervisor)
+* Irreversible "Bearbeitet" status with processor and timestamp in submission details
 * File upload with server-side encryption
 * WordPress Privacy Data Exporter/Eraser (Art. 15, 17 GDPR)
 * Audit log for Supervisor access
 
 **Privacy:**
 
-* Encryption at rest (AES-256-GCM) — data is unreadable in the database
+* Encryption at rest (AES-256-GCM) for submitted form payloads; technical metadata such as IDs, timestamps, and status remains unencrypted
 * HMAC-based blind index for data subject requests (Art. 15 GDPR)
-* Automatic deletion of expired submissions (Art. 17 GDPR)
+* Automatic expiry-based deletion of non-restricted submissions (Art. 17 GDPR); Art. 18 restricted submissions are excluded
 * Restriction of processing possible (Art. 18 GDPR)
 * Consent texts immutably versioned (Art. 7 para. 1 GDPR)
 * No external script loading — CAPTCHA widget bundled locally
@@ -39,7 +40,7 @@ WP DSGVO Form is a WordPress plugin for GDPR-compliant contact forms. All submis
 **Requirements:**
 
 * PHP 8.1 or higher
-* WordPress 6.0 or higher
+* WordPress 6.8 or higher
 * OpenSSL PHP extension
 * DSGVO_FORM_ENCRYPTION_KEY defined in wp-config.php
 
@@ -58,7 +59,7 @@ WP DSGVO Form is a WordPress plugin for GDPR-compliant contact forms. All submis
 
 = Where is form data stored? =
 
-All form data is stored AES-256-GCM encrypted in custom database tables. Decryption only occurs on authorized access.
+Form payloads are stored AES-256-GCM encrypted in custom database tables. Technical metadata such as IDs, timestamps, and status is not encrypted. Payload decryption only occurs on authorized access.
 
 = What happens on uninstall? =
 
@@ -77,6 +78,12 @@ No. The plugin uses a self-hosted CAPTCHA service. The widget script is bundled 
 Yes. Pages with DSGVO forms should be excluded from page caching (e.g. WP Super Cache, W3 Total Cache, LiteSpeed Cache). Cached pages may contain expired CAPTCHA tokens and WordPress nonces, causing failed form submissions.
 
 == Changelog ==
+
+= 1.4.0 =
+* Added an irreversible processing marker that records who marked an unrestricted submission as processed and when.
+* Prioritized the processed status in admin and recipient lists while keeping restricted status separate.
+* Updated Plugin Check CI matrix to WordPress 6.8–7.2, pinned the action revision, and added checks for resolved core versions and database-error output.
+* Updated JavaScript tooling and npm development dependencies; CI uses Node.js 24.15.0.
 
 = 1.3.0 =
 * Security: npm dependencies updated to 0 vulnerabilities
@@ -103,6 +110,9 @@ Yes. Pages with DSGVO forms should be excluded from page caching (e.g. WP Super 
 * Form builder, Gutenberg block, recipient login
 
 == Upgrade Notice ==
+
+= 1.4.0 =
+Requires WordPress 6.8 or later. Update WordPress before upgrading the plugin.
 
 = 1.3.0 =
 Security update: npm dependencies updated, ESLint v10 compatibility, Plugin Checker fixes.

@@ -277,6 +277,8 @@ EXCLUDES=(
     "phpstan.neon"
     "phpstan-bootstrap.php"
     "jest.config.js"
+    "vitest.config.mjs"
+    "vitest.setup.js"
     "webpack.config.js"
     "composer.json"
     "composer.lock"
@@ -330,6 +332,8 @@ if $DRY_RUN; then
         ! -name 'phpstan.neon' \
         ! -name 'phpstan-bootstrap.php' \
         ! -name 'jest.config.js' \
+        ! -name 'vitest.config.mjs' \
+        ! -name 'vitest.setup.js' \
         ! -name 'webpack.config.js' \
         ! -name 'composer.json' \
         ! -name 'composer.lock' \
@@ -362,6 +366,8 @@ if $DRY_RUN; then
         ! -name 'phpstan.neon' \
         ! -name 'phpstan-bootstrap.php' \
         ! -name 'jest.config.js' \
+        ! -name 'vitest.config.mjs' \
+        ! -name 'vitest.setup.js' \
         ! -name 'webpack.config.js' \
         ! -name 'composer.json' \
         ! -name 'composer.lock' \

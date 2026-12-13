@@ -1,25 +1,28 @@
 # WP DSGVO Form
 
-DSGVO-konformes Formular-Plugin für WordPress mit AES-256 verschlüsselter Speicherung.
+DSGVO-konformes Formular-Plugin für WordPress mit AES-256-GCM-Verschlüsselung der Formular-Payloads.
 
-![WordPress](https://img.shields.io/badge/WordPress-6.0%2B-blue)
+![WordPress](https://img.shields.io/badge/WordPress-6.8%2B-blue)
 ![PHP](https://img.shields.io/badge/PHP-8.1%2B-purple)
 ![License](https://img.shields.io/badge/License-GPLv2-green)
-![Version](https://img.shields.io/badge/Version-1.1.0-orange)
+![Version](https://img.shields.io/badge/Version-1.4.0-orange)
+
+> Plugin-Version: 1.4.0 · Release-Details: [readme.txt](readme.txt).
 
 ## Überblick
 
-WP DSGVO Form ist ein WordPress-Plugin für datenschutzkonforme Kontaktformulare. Alle Einsendungen werden mit AES-256-GCM verschlüsselt in der Datenbank gespeichert. Das Plugin wurde mit Fokus auf die Anforderungen der DSGVO (Datenschutz-Grundverordnung) entwickelt.
+WP DSGVO Form ist ein WordPress-Plugin für datenschutzkonforme Kontaktformulare. Die Formular-Payloads werden mit AES-256-GCM verschlüsselt in der Datenbank gespeichert. Technische Metadaten wie IDs, Zeitstempel und Status sind davon ausgenommen. Das Plugin wurde mit Fokus auf die Anforderungen der DSGVO (Datenschutz-Grundverordnung) entwickelt.
 
 ### Hauptfunktionen
 
-- **AES-256-GCM Verschlüsselung** aller Formulardaten (at-rest)
+- **AES-256-GCM Verschlüsselung** der Formular-Payloads (at-rest)
 - **Konfigurierbarer Formular-Builder** in der Admin-UI mit Feldbreiten-Steuerung
 - **Gutenberg-Block** für einfache Einbindung in Beiträge und Seiten
 - **CAPTCHA-Integration** mit selbstgehostetem Service (kein externer Script-Load)
 - **Einwilligungstexte** mit sprachspezifischer Versionierung (Art. 7 DSGVO)
-- **Automatische Datenlöschung** nach konfigurierbarer Aufbewahrungsfrist
+- **Automatische fristenbasierte Löschung** abgelaufener, nicht eingeschränkter Einsendungen; Art.-18-Einsendungen bleiben ausgenommen
 - **Empfänger-Login** mit eigenen Rollen (Reader, Supervisor)
+- **Irreversibler Bearbeitet-Status** mit Bearbeiter und Zeitpunkt in den Einsendungsdetails
 - **Datei-Upload** mit serverseitiger Verschlüsselung
 - **WordPress Privacy Data Exporter/Eraser** (Art. 15, 17 DSGVO)
 - **Audit-Log** für Supervisor-Zugriffe
@@ -32,9 +35,14 @@ wp-dsgvo-form/
 ├── wp-dsgvo-form.php          # Plugin-Einstiegspunkt, Hooks
 ├── includes/                   # PHP-Klassen (Namespace: WpDsgvoForm\)
 │   ├── Admin/                  # Admin-Seiten (FormEditPage, Settings, etc.)
+│   ├── Api/                    # REST-Endpunkte
+│   ├── Captcha/                # CAPTCHA-Validierung
+│   ├── Encryption/             # EncryptionService, KeyManager, KekRotation
 │   ├── Models/                 # Datenmodelle (Form, Submission, ConsentVersion)
-│   ├── Security/               # EncryptionService, KekRotation, CaptchaVerifier
-│   └── Privacy/                # PrivacyHandler, DataExporter, DataEraser
+│   ├── Privacy/                # WordPress Privacy Exporter/Eraser
+│   ├── Recipient/              # Empfängerbereich und Einsendungsansichten
+│   ├── Security/               # CSP-Header und IP-Auflösung
+│   └── Submission/             # Bearbeitet-Service, Exception, Metadaten-Renderer
 ├── src/                        # React-Quellcode (Gutenberg Block)
 ├── build/                      # Kompilierte Block-Assets
 ├── public/js/                  # captcha.min.js (lokal gebündelt)
@@ -49,12 +57,13 @@ Alle Custom Tables verwenden `$wpdb->prefix`:
 
 | Tabelle | Inhalt |
 |---------|--------|
-| `wp_dsgvoform_forms` | Formular-Konfigurationen |
-| `wp_dsgvoform_fields` | Feld-Definitionen pro Formular |
-| `wp_dsgvoform_submissions` | Einsendungen (AES-256 verschlüsselt) |
-| `wp_dsgvoform_recipients` | Empfänger pro Formular |
-| `wp_dsgvoform_consent_versions` | Einwilligungstexte (versioniert, pro Sprache) |
-| `wp_dsgvoform_audit_log` | Audit-Log (Supervisor-Zugriffe) |
+| `{$wpdb->prefix}dsgvo_forms` | Formular-Konfigurationen |
+| `{$wpdb->prefix}dsgvo_fields` | Feld-Definitionen pro Formular |
+| `{$wpdb->prefix}dsgvo_submissions` | Einsendungen; Formular-Payloads AES-256-GCM-verschlüsselt, technische Metadaten unverschlüsselt |
+| `{$wpdb->prefix}dsgvo_submission_files` | Metadaten verschlüsselter Datei-Uploads |
+| `{$wpdb->prefix}dsgvo_form_recipients` | Empfänger pro Formular |
+| `{$wpdb->prefix}dsgvo_consent_versions` | Einwilligungstexte (versioniert, pro Sprache) |
+| `{$wpdb->prefix}dsgvo_audit_log` | Audit-Log |
 
 ### Rollen
 
@@ -73,7 +82,7 @@ Alle Custom Tables verwenden `$wpdb->prefix`:
 | Art. 7 Abs. 1 (Nachweispflicht) | Einwilligungstexte unveränderlich versioniert |
 | Art. 12 Abs. 1 (Verständliche Sprache) | Consent-Texte pro Sprache konfigurierbar, Fail-Closed bei fehlender Übersetzung |
 | Art. 15 (Auskunftsrecht) | WordPress Privacy Data Exporter |
-| Art. 17 (Recht auf Löschung) | WordPress Privacy Data Eraser + automatische Löschung |
+| Art. 17 (Recht auf Löschung) | WordPress Privacy Data Eraser + fristenbasierte automatische Löschung nicht eingeschränkter Einsendungen; Art.-18-Einsendungen sind ausgenommen |
 | Art. 18 (Einschränkung) | Einsendungen können als eingeschränkt markiert werden |
 | Art. 25 (Privacy by Design) | Verschlüsselung at-rest, HMAC-basierter Blind Index |
 | Art. 30 (Verarbeitungsverzeichnis) | Audit-Log aller Datenzugriffe |
@@ -81,7 +90,7 @@ Alle Custom Tables verwenden `$wpdb->prefix`:
 ## Voraussetzungen
 
 - PHP 8.1 oder höher
-- WordPress 6.0 oder höher
+- WordPress 6.8 oder höher (getestet bis WordPress 7.2)
 - OpenSSL PHP-Extension
 - `DSGVO_FORM_ENCRYPTION_KEY` in `wp-config.php` definiert
 
@@ -98,13 +107,17 @@ Alle Custom Tables verwenden `$wpdb->prefix`:
 4. Unter **DSGVO Formulare > Einstellungen** die gewünschten Optionen konfigurieren.
 5. Neues Formular erstellen und per Gutenberg-Block einbinden.
 
+Für Entwicklung und npm-basierte Prüfungen wird Node.js 24.15.0 verwendet; Node.js ist keine Laufzeitvoraussetzung für das Plugin.
+
+Die Plugin-Check-CI-Matrix prüft die unterstützten WordPress-Versionen 6.8 bis 7.2.
+
 > **Wichtig:** Seiten mit DSGVO-Formularen sollten vom Seiten-Cache ausgeschlossen werden (z.B. WP Super Cache, W3 Total Cache, LiteSpeed Cache). Gecachte Seiten können abgelaufene CAPTCHA-Tokens und WordPress-Nonces enthalten.
 
 ## FAQ
 
 ### Wo werden die Formulardaten gespeichert?
 
-Alle Formulardaten werden AES-256-GCM verschlüsselt in eigenen Datenbanktabellen gespeichert. Die Entschlüsselung erfolgt nur bei berechtigtem Zugriff.
+Die Formular-Payloads werden AES-256-GCM verschlüsselt in eigenen Datenbanktabellen gespeichert. Technische Metadaten wie IDs, Zeitstempel und Status bleiben unverschlüsselt. Die Entschlüsselung der Payloads erfolgt nur bei berechtigtem Zugriff.
 
 ### Was passiert bei der Deinstallation?
 
@@ -119,6 +132,13 @@ Das Plugin unterstützt die Rechtsgrundlagen "Einwilligung" (Art. 6 Abs. 1 lit. 
 Nein. Das Plugin nutzt einen selbstgehosteten CAPTCHA-Service. Das Widget-Script wird lokal gebündelt — kein externer Script-Load, keine IP-Übertragung beim Seitenaufruf.
 
 ## Changelog
+
+### 1.4.0
+
+- Irreversibler Bearbeitet-Status für Einsendungen mit Bearbeiter und Zeitpunkt.
+- Bearbeitet wird in Admin- und Empfängerlisten vor ungelesen/gelesen angezeigt; ein eingeschränkter Status bleibt separat sichtbar.
+- Plugin Check läuft als Matrix für WordPress 6.8–7.2 mit fest gepinnter Action-Version, Prüfung der aufgelösten Core-Version und Erkennung von Datenbankfehler-Ausgaben.
+- JavaScript-Tooling und npm-Entwicklungsabhängigkeiten aktualisiert; CI verwendet Node.js 24.15.0.
 
 ### 1.1.0
 
@@ -150,7 +170,7 @@ Nein. Das Plugin nutzt einen selbstgehosteten CAPTCHA-Service. Das Widget-Script
 
 ## Haftungsausschluss
 
-Dieses Plugin stellt technische Maßnahmen zur Unterstützung der DSGVO-Konformität bereit (Verschlüsselung, Einwilligungsverwaltung, automatische Löschung, Audit-Logging). Es ersetzt jedoch keine Rechtsberatung.
+Dieses Plugin stellt technische Maßnahmen zur Unterstützung der DSGVO-Konformität bereit (Verschlüsselung, Einwilligungsverwaltung, fristenbasierte automatische Löschung nicht eingeschränkter Einsendungen, Audit-Logging). Es ersetzt jedoch keine Rechtsberatung.
 
 Der Betreiber der Website ist für die korrekte Konfiguration des Plugins, die rechtliche Prüfung der Einwilligungstexte, die Einhaltung der Aufbewahrungsfristen sowie die Erstellung eines vollständigen Verarbeitungsverzeichnisses selbst verantwortlich. Bei Fragen zur datenschutzrechtlichen Konformität wenden Sie sich bitte an Ihren Datenschutzbeauftragten oder einen spezialisierten Rechtsanwalt.
 

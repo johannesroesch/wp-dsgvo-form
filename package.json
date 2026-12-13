@@ -1,6 +1,6 @@
 {
     "name": "wp-dsgvo-form",
-    "version": "1.0.0",
+    "version": "1.4.0",
     "description": "WordPress-Plugin for DSGVO-compliant forms with Gutenberg block",
     "private": true,
     "engines": {
