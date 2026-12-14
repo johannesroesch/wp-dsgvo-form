@@ -25,7 +25,7 @@ WP DSGVO Form is a WordPress plugin for GDPR-compliant contact forms. Form paylo
 * Recipient login with custom roles (Reader, Supervisor)
 * Irreversible "Bearbeitet" status with processor and timestamp in submission details
 * File upload with server-side encryption
-* WordPress Privacy Data Exporter/Eraser (Art. 15, 17 GDPR)
+* WordPress Privacy Data Exporter/Eraser (Art. 15, 17 GDPR; attachment metadata only in the export)
 * Audit log for Supervisor access
 
 **Privacy:**
@@ -36,6 +36,8 @@ WP DSGVO Form is a WordPress plugin for GDPR-compliant contact forms. Form paylo
 * Restriction of processing possible (Art. 18 GDPR)
 * Consent texts immutably versioned (Art. 7 para. 1 GDPR)
 * No external script loading — CAPTCHA widget bundled locally
+
+The automatic WordPress personal-data export includes only attachment name, MIME type, and file size—not original files. If required, the operator provides original attachments through a separately operated, identity-verified, and audited process outside this automatic export. Art. 18 restrictions, pending deletions, and other applicable legal requirements must be respected.
 
 **Requirements:**
 
@@ -82,6 +84,10 @@ Yes. Pages with DSGVO forms should be excluded from page caching (e.g. WP Super 
 = 1.4.0 =
 * Added an irreversible processing marker that records who marked an unrestricted submission as processed and when.
 * Prioritized the processed status in admin and recipient lists while keeping restricted status separate.
+* Added retry-safe deletion with pending markers; pending rows are blocked from normal access and retries require deletion authorization.
+* Restricted submissions are available only for Admin/Supervisor oversight and are excluded from deletion paths.
+* Required audit events now fail closed: protected operations abort if their audit entry cannot be recorded.
+* New crypto-version-1 writes use row/context-bound AES-GCM AAD and authenticated header MACs; existing V0 headers require explicit WP-CLI baseline migration.
 * Updated Plugin Check CI matrix to WordPress 6.8–7.2, pinned the action revision, and added checks for resolved core versions and database-error output.
 * Updated JavaScript tooling and npm development dependencies; CI uses Node.js 24.15.0.
 
@@ -113,6 +119,16 @@ Yes. Pages with DSGVO forms should be excluded from page caching (e.g. WP Super 
 
 = 1.4.0 =
 Requires WordPress 6.8 or later. Update WordPress before upgrading the plugin.
+
+Crypto-version-0 records without valid row MACs and an authenticated migration guard are not decrypted through normal application access. No automatic crypto-header migration is performed. Before migrating, secure backups of the database and encrypted file storage, and securely preserve the configured KEK. Independently verify a common baseline covering both backup components. The fingerprint must be the 64-character lowercase SHA-256 digest of that verified common baseline artifact or manifest; the plugin checks its format and binds it to the authenticated guard but cannot verify backup contents or prove historical integrity before that baseline.
+
+Example using an independently verified manifest that references both the database and encrypted file-storage backups:
+
+`VERIFIED_BACKUP_SHA256="$(shasum -a 256 /secure/path/verified-backup-manifest | awk '{ print $1 }')"`
+
+`wp dsgvo-form rotate-kek --migrate-crypto-headers --baseline-fingerprint="$VERIFIED_BACKUP_SHA256" --confirm-trusted-baseline --batch-size=100`
+
+The explicit, restartable migration updates header MAC metadata only; encrypted payloads are not rewritten. Existing invalid MACs cause the operation to stop, not be replaced. Run it separately from KEK rotation and lookup rehash. After KEK rotation, `--rehash-only` uses the currently configured KEK by default; alternatively, pass `--new-key=<base64-key>` with the key used in the committed rotation. Keep keys confidential; never put real keys in examples or logs.
 
 = 1.3.0 =
 Security update: npm dependencies updated, ESLint v10 compatibility, Plugin Checker fixes.

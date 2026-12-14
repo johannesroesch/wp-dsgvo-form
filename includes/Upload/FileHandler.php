@@ -13,6 +13,8 @@ namespace WpDsgvoForm\Upload;
 
 defined( 'ABSPATH' ) || exit;
 
+use WpDsgvoForm\Encryption\CryptoContext;
+use WpDsgvoForm\Encryption\CryptoAuthenticator;
 use WpDsgvoForm\Encryption\EncryptionService;
 
 /**
@@ -76,12 +78,16 @@ class FileHandler {
 	 * @param string                 $form_dek_iv_base64         Base64-encoded form DEK IV.
 	 * @param array<string, string>  $allowed_mimes              Allowed MIME types (default: pdf, jpg, jpeg, png).
 	 * @param int    $max_size                   Max file size in bytes (default: 5 MB).
+	 * @param array<string, mixed>|null $crypto_context Row-bound context with form_id, submission_id, file_id, field_id, form_crypto_version, and form_crypto_mac.
 	 * @return array{
 	 *     file_path: string,
 	 *     original_name: string,
 	 *     mime_type: string,
 	 *     file_size: int,
-	 *     encrypted_key: string
+	 *     encrypted_key: string,
+	 *     crypto_version: int,
+	 *     crypto_mac: string,
+	 *     crypto_cipher_hash: string
 	 * } File metadata for DB storage.
 	 * @throws \RuntimeException If validation or encryption fails.
 	 */
@@ -91,8 +97,27 @@ class FileHandler {
 		string $encrypted_form_dek_base64,
 		string $form_dek_iv_base64,
 		array $allowed_mimes = array(),
-		int $max_size = 0
+		int $max_size = 0,
+		?array $crypto_context = null
 	): array {
+		if ( null === $crypto_context
+			|| ! isset( $crypto_context['form_id'], $crypto_context['submission_id'], $crypto_context['file_id'], $crypto_context['field_id'], $crypto_context['form_crypto_version'], $crypto_context['form_crypto_mac'] )
+			|| ! is_int( $crypto_context['form_id'] )
+			|| ! is_int( $crypto_context['submission_id'] )
+			|| ! is_int( $crypto_context['file_id'] )
+			|| ! is_int( $crypto_context['field_id'] )
+			|| ! is_int( $crypto_context['form_crypto_version'] )
+			|| ! is_string( $crypto_context['form_crypto_mac'] )
+			|| 1 !== preg_match( '/^[a-f0-9]{64}$/D', $crypto_context['form_crypto_mac'] )
+			|| $form_id !== $crypto_context['form_id']
+			|| $crypto_context['submission_id'] < 1
+			|| $crypto_context['file_id'] < 1
+			|| $crypto_context['field_id'] < 1
+			|| ! in_array( $crypto_context['form_crypto_version'], array( CryptoContext::LEGACY_VERSION, CryptoContext::AAD_VERSION ), true )
+		) {
+			throw new \RuntimeException( 'Authenticated file encryption context is required.' );
+		}
+
 		if ( empty( $allowed_mimes ) ) {
 			$allowed_mimes = self::DEFAULT_ALLOWED_MIMES;
 		}
@@ -134,32 +159,65 @@ class FileHandler {
 
 			$file_size = strlen( $file_contents );
 
-			// SEC-FILE-07: Encrypt the file content.
-			$encrypted = $this->encryption->encrypt_file(
+			// SEC-FILE-07: Encrypt with the reserved file ID and authenticated form header.
+			$encrypted      = $this->encryption->encrypt_file_versioned(
 				$file_contents,
 				$encrypted_form_dek_base64,
-				$form_dek_iv_base64
+				$form_dek_iv_base64,
+				$crypto_context['form_id'],
+				$crypto_context['submission_id'],
+				$crypto_context['file_id'],
+				$crypto_context['field_id'],
+				$crypto_context['form_crypto_version'],
+				$crypto_context['form_crypto_mac'],
+				CryptoContext::AAD_VERSION
 			);
+			$crypto_version = (int) $encrypted['crypto_version'];
 
 			// Pack encrypted components for disk storage.
 			$encrypted_blob = $this->pack_encrypted_blob( $encrypted );
 
 			// Store encrypted file in protected directory.
-			$storage_path = $this->store_encrypted_file(
+			$storage_path       = $this->store_encrypted_file(
 				$encrypted_blob,
 				$form_id
 			);
+			$crypto_cipher_hash = hash( 'sha256', $encrypted_blob );
+			try {
+				$crypto_mac = ( new CryptoAuthenticator( $this->encryption->get_key_manager() ) )->file_mac(
+					$crypto_context['form_id'],
+					$crypto_context['submission_id'],
+					$crypto_context['file_id'],
+					$crypto_context['field_id'],
+					$crypto_version,
+					$storage_path,
+					$original_name,
+					$mime_type,
+					$file_size,
+					$encrypted['encrypted_content'],
+					$encrypted['iv'],
+					$encrypted['tag'],
+					$crypto_cipher_hash,
+					$encrypted['encrypted_key']
+				);
+			} catch ( \Throwable $exception ) {
+				$this->delete_file( $storage_path );
+				throw new \RuntimeException( 'Failed to authenticate encrypted file metadata.', 0, $exception );
+			}
 		} finally {
 			// Always delete the temporary plaintext file, even on exception.
 			wp_delete_file( $uploaded['file'] );
 		}
 
 		return array(
-			'file_path'     => $storage_path,
-			'original_name' => $original_name,
-			'mime_type'     => $mime_type,
-			'file_size'     => $file_size,
-			'encrypted_key' => $encrypted['encrypted_key'],
+			'file_path'          => $storage_path,
+			'original_name'      => $original_name,
+			'mime_type'          => $mime_type,
+			'file_size'          => $file_size,
+			'encrypted_key'      => $encrypted['encrypted_key'],
+			'crypto_version'     => $crypto_version,
+			'crypto_mac'         => $crypto_mac,
+			'crypto_cipher_hash' => $crypto_cipher_hash,
 		);
 	}
 
@@ -173,6 +231,7 @@ class FileHandler {
 	 * @param string $encrypted_key_base64       Base64-encoded encrypted file-DEK.
 	 * @param string $encrypted_form_dek_base64  Base64-encoded encrypted form DEK.
 	 * @param string $form_dek_iv_base64         Base64-encoded form DEK IV.
+	 * @param array<string, mixed>|null $crypto_context Authenticated row metadata: form/submission/file/field IDs, versions, MACs, cipher hash, original name, MIME type, and plaintext size. Required for V0 and V1.
 	 * @return string Raw decrypted file contents.
 	 * @throws \RuntimeException If file not found or decryption fails.
 	 */
@@ -180,10 +239,51 @@ class FileHandler {
 		string $file_path,
 		string $encrypted_key_base64,
 		string $encrypted_form_dek_base64,
-		string $form_dek_iv_base64
+		string $form_dek_iv_base64,
+		?array $crypto_context = null
 	): string {
 		// SEC-FILE-11: Validate path to prevent directory traversal.
 		$full_path = $this->validate_file_path( $file_path );
+		if ( null === $crypto_context
+			|| ! isset(
+				$crypto_context['form_id'],
+				$crypto_context['submission_id'],
+				$crypto_context['file_id'],
+				$crypto_context['field_id'],
+				$crypto_context['form_crypto_version'],
+				$crypto_context['form_crypto_mac'],
+				$crypto_context['file_crypto_version'],
+				$crypto_context['file_crypto_mac'],
+				$crypto_context['crypto_cipher_hash'],
+				$crypto_context['original_name'],
+				$crypto_context['mime_type'],
+				$crypto_context['file_size']
+			)
+			|| ! is_int( $crypto_context['form_id'] )
+			|| ! is_int( $crypto_context['submission_id'] )
+			|| ! is_int( $crypto_context['file_id'] )
+			|| ! is_int( $crypto_context['field_id'] )
+			|| ! is_int( $crypto_context['form_crypto_version'] )
+			|| ! is_int( $crypto_context['file_crypto_version'] )
+			|| ! is_int( $crypto_context['file_size'] )
+			|| ! is_string( $crypto_context['form_crypto_mac'] )
+			|| 1 !== preg_match( '/^[a-f0-9]{64}$/D', $crypto_context['form_crypto_mac'] )
+			|| ! is_string( $crypto_context['file_crypto_mac'] )
+			|| 1 !== preg_match( '/^[a-f0-9]{64}$/D', $crypto_context['file_crypto_mac'] )
+			|| ! is_string( $crypto_context['crypto_cipher_hash'] )
+			|| 1 !== preg_match( '/^[a-f0-9]{64}$/D', $crypto_context['crypto_cipher_hash'] )
+			|| ! is_string( $crypto_context['original_name'] )
+			|| ! is_string( $crypto_context['mime_type'] )
+			|| $crypto_context['form_id'] < 1
+			|| $crypto_context['submission_id'] < 1
+			|| $crypto_context['file_id'] < 1
+			|| $crypto_context['field_id'] < 1
+			|| $crypto_context['file_size'] < 0
+			|| ! in_array( $crypto_context['form_crypto_version'], array( CryptoContext::LEGACY_VERSION, CryptoContext::AAD_VERSION ), true )
+			|| ! in_array( $crypto_context['file_crypto_version'], array( CryptoContext::LEGACY_VERSION, CryptoContext::AAD_VERSION ), true )
+		) {
+			throw new \RuntimeException( 'Authenticated file decryption context is required.' );
+		}
 
 		if ( ! file_exists( $full_path ) || ! is_readable( $full_path ) ) {
 			throw new \RuntimeException( 'Encrypted file not found or not readable.' );
@@ -199,6 +299,10 @@ class FileHandler {
 		if ( false === $encrypted_blob ) {
 			throw new \RuntimeException( 'Failed to read encrypted file.' );
 		}
+		$actual_cipher_hash = hash( 'sha256', $encrypted_blob );
+		if ( ! hash_equals( $crypto_context['crypto_cipher_hash'], $actual_cipher_hash ) ) {
+			throw new \RuntimeException( 'Encrypted file hash does not match its authenticated metadata.' );
+		}
 
 		// Unpack: ciphertext + iv (12 bytes) + tag (16 bytes).
 		$unpacked          = $this->unpack_encrypted_blob( $encrypted_blob );
@@ -206,13 +310,26 @@ class FileHandler {
 		$iv                = $unpacked['iv'];
 		$tag               = $unpacked['tag'];
 
-		return $this->encryption->decrypt_file(
+		return $this->encryption->decrypt_file_versioned(
 			$encrypted_content,
 			$iv,
 			$tag,
 			$encrypted_key_base64,
 			$encrypted_form_dek_base64,
-			$form_dek_iv_base64
+			$form_dek_iv_base64,
+			$crypto_context['form_id'],
+			$crypto_context['submission_id'],
+			$crypto_context['file_id'],
+			$crypto_context['field_id'],
+			$crypto_context['form_crypto_version'],
+			$crypto_context['form_crypto_mac'],
+			$crypto_context['file_crypto_version'],
+			$crypto_context['file_crypto_mac'],
+			$crypto_context['crypto_cipher_hash'],
+			$file_path,
+			$crypto_context['original_name'],
+			$crypto_context['mime_type'],
+			$crypto_context['file_size']
 		);
 	}
 
@@ -222,13 +339,16 @@ class FileHandler {
 	 * SEC-FILE-09: Files must be deleted when submissions are deleted.
 	 *
 	 * @param string $file_path Relative path in the upload directory.
-	 * @return bool True if deleted, false if file did not exist.
+	 * @return bool True when the file is absent after this call.
 	 */
 	public function delete_file( string $file_path ): bool {
 		// SEC-FILE-11: Validate path to prevent directory traversal.
 		$full_path = $this->validate_file_path( $file_path );
 
-		if ( ! file_exists( $full_path ) ) {
+		if ( ! file_exists( $full_path ) && ! is_link( $full_path ) ) {
+			return true;
+		}
+		if ( is_dir( $full_path ) ) {
 			return false;
 		}
 
@@ -251,7 +371,7 @@ class FileHandler {
 			}
 		}
 
-		return true;
+		return ! file_exists( $full_path ) && ! is_link( $full_path );
 	}
 
 	/**
@@ -330,15 +450,32 @@ class FileHandler {
 	 * @throws \RuntimeException If path traversal is detected.
 	 */
 	private function validate_file_path( string $file_path ): string {
-		// Reject suspicious patterns in the input.
-		if ( preg_match( '/\.\.[\/\\\\]/', $file_path ) ) {
+		// Paths in DB are relative to the plugin storage root only.
+		if ( '' === $file_path || str_starts_with( $file_path, '/' ) || str_contains( $file_path, '\\' ) || str_contains( $file_path, "\0" ) ) {
 			throw new \RuntimeException(
-				'Invalid file path: directory traversal not allowed.'
+				'Invalid file path: an absolute or malformed path is not allowed.'
 			);
+		}
+		$segments = explode( '/', $file_path );
+		foreach ( $segments as $segment ) {
+			if ( '' === $segment || '.' === $segment || '..' === $segment ) {
+				throw new \RuntimeException( 'Invalid file path: directory traversal not allowed.' );
+			}
 		}
 
 		$base_dir  = $this->get_upload_base_dir();
 		$full_path = $base_dir . '/' . $file_path;
+		if ( is_link( $base_dir ) ) {
+			throw new \RuntimeException( 'Invalid file path: storage root must not be a symbolic link.' );
+		}
+
+		$cursor = $base_dir;
+		foreach ( $segments as $segment ) {
+			$cursor .= '/' . $segment;
+			if ( is_link( $cursor ) ) {
+				throw new \RuntimeException( 'Invalid file path: symbolic links are not allowed.' );
+			}
+		}
 
 		// For existing files: verify resolved path is within the base directory.
 		$realpath = realpath( $full_path );
@@ -346,7 +483,7 @@ class FileHandler {
 		if ( false !== $realpath ) {
 			$real_base = realpath( $base_dir );
 
-			if ( false === $real_base || strpos( $realpath, $real_base . DIRECTORY_SEPARATOR ) !== 0 ) {
+			if ( false === $real_base || ( $real_base !== $realpath && strpos( $realpath, $real_base . DIRECTORY_SEPARATOR ) !== 0 ) ) {
 				throw new \RuntimeException(
 					'Invalid file path: path traversal detected.'
 				);

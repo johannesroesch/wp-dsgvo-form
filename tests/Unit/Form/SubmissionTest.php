@@ -254,28 +254,21 @@ class SubmissionTest extends TestCase {
 	/**
 	 * @test
 	 */
-	public function test_delete_removes_submission_returns_true(): void {
+	public function test_delete_returns_false_when_submission_is_missing(): void {
 		$wpdb = $this->mock_wpdb();
+		$wpdb->shouldReceive( 'get_row' )->once()->andReturn( null );
 
-		$wpdb->shouldReceive( 'delete' )
-			->once()
-			->with( 'wp_dsgvo_submissions', [ 'id' => 5 ], [ '%d' ] )
-			->andReturn( 1 );
-
-		$this->assertTrue( Submission::delete( 5 ) );
+		$this->assertFalse( Submission::delete( 5 ) );
 	}
 
 	/**
 	 * @test
 	 */
-	public function test_delete_returns_false_on_failure(): void {
+	public function test_delete_rejects_nonpositive_id_without_database_access(): void {
 		$wpdb = $this->mock_wpdb();
+		$wpdb->shouldNotReceive( 'get_row' );
 
-		$wpdb->shouldReceive( 'delete' )
-			->once()
-			->andReturn( false );
-
-		$this->assertFalse( Submission::delete( 999 ) );
+		$this->assertFalse( Submission::delete( 0 ) );
 	}
 
 	// ──────────────────────────────────────────────────
@@ -290,24 +283,12 @@ class SubmissionTest extends TestCase {
 		$wpdb = $this->mock_wpdb();
 
 		Functions\when( 'current_time' )->justReturn( '2026-04-17 12:00:00' );
-
-		$wpdb->shouldReceive( 'get_col' )
-			->once()
-			->andReturn( [ '1', '2', '3' ] );
-
-		$wpdb->shouldReceive( 'get_col' )
-			->once()
-			->andReturn( [ '/uploads/file1.pdf', '/uploads/file2.jpg' ] );
-
-		$wpdb->shouldReceive( 'query' )
-			->once()
-			->andReturn( 3 );
+		$wpdb->shouldReceive( 'get_col' )->once()->andReturn( array() );
 
 		$result = Submission::delete_expired();
 
-		$this->assertSame( 3, $result['count'] );
-		$this->assertCount( 2, $result['file_paths'] );
-		$this->assertContains( '/uploads/file1.pdf', $result['file_paths'] );
+		$this->assertSame( 0, $result['count'] );
+		$this->assertSame( array(), $result['file_paths'] );
 	}
 
 	/**
@@ -774,17 +755,10 @@ class SubmissionTest extends TestCase {
 	 */
 	public function test_mark_as_read_updates_flag(): void {
 		$wpdb = $this->mock_wpdb();
-
-		$wpdb->shouldReceive( 'update' )
-			->once()
-			->with(
-				'wp_dsgvo_submissions',
-				[ 'is_read' => 1 ],
-				[ 'id' => 7 ],
-				[ '%d' ],
-				[ '%d' ]
-			)
-			->andReturn( 1 );
+		$query_template = 'UPDATE `wp_dsgvo_submissions` s INNER JOIN `wp_dsgvo_forms` f ON f.id = s.form_id SET s.is_read = %d WHERE s.id = %d AND s.deletion_pending = %d AND f.deletion_pending = %d';
+		$prepared_query = 'UPDATE `wp_dsgvo_submissions` s INNER JOIN `wp_dsgvo_forms` f ON f.id = s.form_id SET s.is_read = 1 WHERE s.id = 7 AND s.deletion_pending = 0 AND f.deletion_pending = 0';
+		$wpdb->shouldReceive( 'prepare' )->once()->with( $query_template, 1, 7, 0, 0 )->andReturn( $prepared_query );
+		$wpdb->shouldReceive( 'query' )->once()->with( $prepared_query )->andReturn( 1 );
 
 		$this->assertTrue( Submission::mark_as_read( 7 ) );
 	}
@@ -924,6 +898,24 @@ class SubmissionTest extends TestCase {
 
 		$this->assertNull( $submission->processed_by );
 		$this->assertNull( $submission->processed_at );
+	}
+
+	/**
+	 * @test
+	 * Pending deletion state is mapped explicitly and old rows default to false.
+	 */
+	public function test_from_row_maps_deletion_pending_marker(): void {
+		$wpdb = $this->mock_wpdb();
+		$wpdb->shouldReceive( 'get_row' )->twice()->andReturn(
+			array( 'id' => 1, 'form_id' => 2, 'deletion_pending' => '1' ),
+			array( 'id' => 2, 'form_id' => 2 )
+		);
+
+		$pending = Submission::find( 1 );
+		$legacy  = Submission::find( 2 );
+
+		$this->assertTrue( $pending->deletion_pending );
+		$this->assertFalse( $legacy->deletion_pending );
 	}
 
 	// ──────────────────────────────────────────────────

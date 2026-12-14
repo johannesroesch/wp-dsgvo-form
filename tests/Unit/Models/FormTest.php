@@ -34,6 +34,20 @@ class FormTest extends TestCase {
 		$this->wpdb->insert_id  = 0;
 		$this->wpdb->last_error = '';
 		$GLOBALS['wpdb']    = $this->wpdb;
+		$this->wpdb->shouldReceive( 'prepare' )->byDefault()->andReturnUsing(
+			static fn ( string $sql ): string => str_contains( $sql, 'SHOW TABLE STATUS LIKE' ) ? 'SHOW TABLE STATUS' : 'SQL'
+		);
+		$this->wpdb->shouldReceive( 'esc_like' )->byDefault()->andReturnUsing(
+			static fn ( string $value ): string => addcslashes( $value, '_%\\' )
+		);
+		$this->wpdb->shouldReceive( 'get_row' )->byDefault()->andReturnUsing(
+			static function ( string $sql ) {
+				return str_contains( $sql, 'SHOW TABLE STATUS' ) ? array( 'Engine' => 'InnoDB' ) : null;
+			}
+		);
+		$this->wpdb->shouldReceive( 'get_var' )->byDefault()->andReturn( null );
+		$this->wpdb->shouldReceive( 'query' )->byDefault()->andReturn( 1 );
+		$this->wpdb->shouldReceive( 'update' )->byDefault()->andReturn( 1 );
 	}
 
 	protected function tearDown(): void {
@@ -67,6 +81,29 @@ class FormTest extends TestCase {
 			],
 			$overrides
 		);
+	}
+
+	/**
+	 * Provides a test-only wrapped-DEK fixture with the required V1 form header.
+	 */
+	private function make_insert_key_manager(): Mockery\MockInterface {
+		$key_manager = Mockery::mock( KeyManager::class );
+		$key_manager->shouldReceive( 'generate_dek' )->once()->andReturn( 'fixture-form-dek' );
+		$key_manager->shouldReceive( 'encrypt_dek' )->once()->with( 'fixture-form-dek' )->andReturn(
+			array( 'encrypted_dek' => 'temporary-wrapper', 'dek_iv' => 'temporary-iv' )
+		);
+		$key_manager->shouldReceive( 'encrypt_form_dek' )->once()->with(
+			Mockery::type( 'int' ),
+			'fixture-form-dek',
+			\WpDsgvoForm\Encryption\CryptoContext::AAD_VERSION
+		)->andReturn(
+			array(
+				'encrypted_dek' => 'fixture-v1-wrapper',
+				'dek_iv'        => 'fixture-v1-iv',
+				'crypto_mac'    => str_repeat( 'a', 64 ),
+			)
+		);
+		return $key_manager;
 	}
 
 	// ------------------------------------------------------------------
@@ -265,7 +302,6 @@ class FormTest extends TestCase {
 		$form->retention_days = 1;
 
 		Functions\when( 'sanitize_title' )->returnArg();
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
 		$this->wpdb->shouldReceive( 'get_var' )->andReturn( null );
 
 		// Should pass validation but fail at KeyManager check.
@@ -281,7 +317,6 @@ class FormTest extends TestCase {
 		$form->retention_days = 3650;
 
 		Functions\when( 'sanitize_title' )->returnArg();
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
 		$this->wpdb->shouldReceive( 'get_var' )->andReturn( null );
 
 		$this->expectException( \RuntimeException::class );
@@ -311,7 +346,6 @@ class FormTest extends TestCase {
 		$form->legal_basis = 'contract';
 
 		Functions\when( 'sanitize_title' )->returnArg();
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
 		$this->wpdb->shouldReceive( 'get_var' )->andReturn( null );
 
 		$this->expectException( \RuntimeException::class );
@@ -331,7 +365,6 @@ class FormTest extends TestCase {
 		Functions\when( 'sanitize_title' )->returnArg();
 
 		// ensure_unique_slug DB check.
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
 		$this->wpdb->shouldReceive( 'get_var' )->andReturn( null );
 
 		$this->expectException( \RuntimeException::class );
@@ -351,20 +384,9 @@ class FormTest extends TestCase {
 		Functions\when( 'sanitize_title' )->returnArg();
 
 		// ensure_unique_slug — slug is unique.
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
 		$this->wpdb->shouldReceive( 'get_var' )->andReturn( null );
 
-		$key_manager = Mockery::mock( KeyManager::class );
-		$key_manager->shouldReceive( 'generate_dek' )
-			->once()
-			->andReturn( 'raw_dek_bytes' );
-		$key_manager->shouldReceive( 'encrypt_dek' )
-			->once()
-			->with( 'raw_dek_bytes' )
-			->andReturn( [
-				'encrypted_dek' => 'encrypted_data',
-				'dek_iv'        => 'iv_value',
-			] );
+		$key_manager = $this->make_insert_key_manager();
 
 		$inserted_data = null;
 		$this->wpdb->shouldReceive( 'insert' )
@@ -375,17 +397,27 @@ class FormTest extends TestCase {
 					return 1;
 				}
 			);
+		$updated_header = null;
+		$this->wpdb->shouldReceive( 'update' )->once()->andReturnUsing(
+			function ( string $table, array $data ) use ( &$updated_header ): int {
+				$updated_header = $data;
+				return 1;
+			}
+		);
 		$this->wpdb->insert_id = 7;
 
 		$id = $form->save( $key_manager );
 
 		$this->assertSame( 7, $id );
 		$this->assertSame( 7, $form->id );
-		$this->assertSame( 'encrypted_data', $form->encrypted_dek );
-		$this->assertSame( 'iv_value', $form->dek_iv );
+		$this->assertSame( 'fixture-v1-wrapper', $form->encrypted_dek );
+		$this->assertSame( 'fixture-v1-iv', $form->dek_iv );
 		$this->assertSame( 1, $form->consent_version );
-		$this->assertSame( 'encrypted_data', $inserted_data['encrypted_dek'] );
-		$this->assertSame( 'iv_value', $inserted_data['dek_iv'] );
+		$this->assertSame( 1, $inserted_data['crypto_version'] );
+		$this->assertNull( $inserted_data['crypto_mac'] );
+		$this->assertSame( 'temporary-wrapper', $inserted_data['encrypted_dek'] );
+		$this->assertSame( array( 'encrypted_dek' => 'fixture-v1-wrapper', 'dek_iv' => 'fixture-v1-iv', 'crypto_mac' => str_repeat( 'a', 64 ) ), $updated_header );
+		$this->assertSame( str_repeat( 'a', 64 ), $form->crypto_mac );
 	}
 
 	// ------------------------------------------------------------------
@@ -398,15 +430,11 @@ class FormTest extends TestCase {
 
 		Functions\when( 'sanitize_title' )->returnArg();
 
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
 		$this->wpdb->shouldReceive( 'get_var' )->andReturn( null );
 
 		$key_manager = Mockery::mock( KeyManager::class );
-		$key_manager->shouldReceive( 'generate_dek' )->andReturn( 'dek' );
-		$key_manager->shouldReceive( 'encrypt_dek' )->andReturn( [
-			'encrypted_dek' => 'x',
-			'dek_iv'        => 'y',
-		] );
+		$key_manager->shouldReceive( 'generate_dek' )->andReturn( 'fixture-form-dek' );
+		$key_manager->shouldReceive( 'encrypt_dek' )->andReturn( array( 'encrypted_dek' => 'temporary-wrapper', 'dek_iv' => 'temporary-iv' ) );
 
 		$this->wpdb->shouldReceive( 'insert' )->once()->andReturn( false );
 		$this->wpdb->insert_id  = 0;
@@ -432,15 +460,9 @@ class FormTest extends TestCase {
 			->andReturn( 'mein-formular' );
 
 		// ensure_unique_slug — unique.
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
 		$this->wpdb->shouldReceive( 'get_var' )->andReturn( null );
 
-		$key_manager = Mockery::mock( KeyManager::class );
-		$key_manager->shouldReceive( 'generate_dek' )->andReturn( 'dek' );
-		$key_manager->shouldReceive( 'encrypt_dek' )->andReturn( [
-			'encrypted_dek' => 'x',
-			'dek_iv'        => 'y',
-		] );
+		$key_manager = $this->make_insert_key_manager();
 
 		$this->wpdb->shouldReceive( 'insert' )->once()->andReturn( 1 );
 		$this->wpdb->insert_id = 1;
@@ -462,16 +484,10 @@ class FormTest extends TestCase {
 
 		// First call: slug 'kontakt' is taken (returns existing id).
 		// Second call: slug 'kontakt-2' is free (returns null).
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
 		$this->wpdb->shouldReceive( 'get_var' )
 			->andReturn( '5', null );
 
-		$key_manager = Mockery::mock( KeyManager::class );
-		$key_manager->shouldReceive( 'generate_dek' )->andReturn( 'dek' );
-		$key_manager->shouldReceive( 'encrypt_dek' )->andReturn( [
-			'encrypted_dek' => 'x',
-			'dek_iv'        => 'y',
-		] );
+		$key_manager = $this->make_insert_key_manager();
 
 		$this->wpdb->shouldReceive( 'insert' )->once()->andReturn( 1 );
 		$this->wpdb->insert_id = 3;
@@ -500,6 +516,7 @@ class FormTest extends TestCase {
 			->andReturn( [
 				'consent_text'    => 'Original consent.',
 				'consent_version' => '3',
+				'deletion_pending' => '0',
 			] );
 
 		$this->wpdb->shouldReceive( 'update' )->once()->andReturn( 1 );
@@ -531,6 +548,7 @@ class FormTest extends TestCase {
 			->andReturn( [
 				'consent_text'    => 'Alter Einwilligungstext.',
 				'consent_version' => '2',
+				'deletion_pending' => '0',
 			] );
 
 		$this->wpdb->shouldReceive( 'update' )->once()->andReturn( 1 );
@@ -546,7 +564,7 @@ class FormTest extends TestCase {
 	// save — update with no existing row (new consent — edge case)
 	// ------------------------------------------------------------------
 
-	public function test_update_handles_null_existing_row(): void {
+	public function test_update_fails_closed_when_existing_form_cannot_be_read(): void {
 		$form               = new Form();
 		$form->id           = 99;
 		$form->title        = 'Ghost';
@@ -555,41 +573,32 @@ class FormTest extends TestCase {
 
 		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
 		$this->wpdb->shouldReceive( 'get_row' )->once()->andReturn( null );
-		$this->wpdb->shouldReceive( 'update' )->once()->andReturn( 1 );
+		$this->wpdb->shouldNotReceive( 'update' );
 
-		Functions\when( 'delete_transient' )->justReturn( true );
+		$this->expectException( \RuntimeException::class );
+		$this->expectExceptionMessage( 'Could not read the form before update.' );
 
 		$form->save();
-
-		// Consent version should not increment when existing row is null.
-		$this->assertSame( 1, $form->consent_version );
 	}
 
 	// ------------------------------------------------------------------
 	// delete
 	// ------------------------------------------------------------------
 
-	public function test_delete_removes_form_and_invalidates_cache(): void {
-		$this->wpdb->shouldReceive( 'delete' )
-			->once()
-			->with( 'wp_dsgvo_forms', [ 'id' => 10 ], [ '%d' ] )
-			->andReturn( 1 );
+	public function test_delete_rejects_invalid_id_without_database_access(): void {
+		$this->wpdb->shouldNotReceive( 'get_row' );
+		$this->wpdb->shouldNotReceive( 'delete' );
 
-		Functions\expect( 'delete_transient' )
-			->once()
-			->with( 'dsgvo_form_10' );
-
-		$this->assertTrue( Form::delete( 10 ) );
+		$this->assertFalse( Form::delete( 0 ) );
 	}
 
-	public function test_delete_returns_false_on_db_failure(): void {
-		$this->wpdb->shouldReceive( 'delete' )
-			->once()
-			->andReturn( false );
+	public function test_delete_denies_non_admin_before_reading_form_or_mutating_database(): void {
+		Functions\when( 'get_current_user_id' )->justReturn( 10 );
+		Functions\when( 'user_can' )->justReturn( false );
+		$this->wpdb->shouldNotReceive( 'get_row' );
+		$this->wpdb->shouldNotReceive( 'delete' );
 
-		Functions\when( 'delete_transient' )->justReturn( true );
-
-		$this->assertFalse( Form::delete( 999 ) );
+		$this->assertFalse( Form::delete( 10 ) );
 	}
 
 	// ------------------------------------------------------------------
@@ -636,6 +645,22 @@ class FormTest extends TestCase {
 		$this->assertSame( 'Kontaktaufnahme', $form->purpose );
 		$this->assertSame( 'Ich stimme zu.', $form->consent_text );
 		$this->assertSame( '2026-01-01 00:00:00', $form->created_at );
+	}
+
+	public function test_find_maps_deletion_pending_and_defaults_legacy_rows_to_false(): void {
+		Functions\when( 'get_transient' )->justReturn( false );
+		$this->wpdb->shouldReceive( 'prepare' )->twice()->andReturn( 'SQL' );
+		$this->wpdb->shouldReceive( 'get_row' )->twice()->andReturn(
+			$this->make_row( array( 'deletion_pending' => '1' ) ),
+			$this->make_row()
+		);
+		Functions\when( 'set_transient' )->justReturn( true );
+
+		$pending = Form::find( 11 );
+		$legacy  = Form::find( 12 );
+
+		$this->assertTrue( $pending->deletion_pending );
+		$this->assertFalse( $legacy->deletion_pending );
 	}
 
 	// ------------------------------------------------------------------
@@ -698,7 +723,6 @@ class FormTest extends TestCase {
 		$form->locale_override = null;
 
 		Functions\when( 'sanitize_title' )->returnArg();
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
 		$this->wpdb->shouldReceive( 'get_var' )->andReturn( null );
 
 		// Should pass locale_override validation but fail at KeyManager check.
@@ -714,7 +738,6 @@ class FormTest extends TestCase {
 		$form->locale_override = 'fr_FR';
 
 		Functions\when( 'sanitize_title' )->returnArg();
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
 		$this->wpdb->shouldReceive( 'get_var' )->andReturn( null );
 
 		// Should pass locale_override validation but fail at KeyManager check.
@@ -741,7 +764,6 @@ class FormTest extends TestCase {
 		$form->locale_override = '';
 
 		Functions\when( 'sanitize_title' )->returnArg();
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
 		$this->wpdb->shouldReceive( 'get_var' )->andReturn( null );
 
 		// Empty string is treated same as null — no locale validation.
@@ -762,15 +784,9 @@ class FormTest extends TestCase {
 
 		Functions\when( 'sanitize_title' )->returnArg();
 
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
 		$this->wpdb->shouldReceive( 'get_var' )->andReturn( null );
 
-		$key_manager = Mockery::mock( KeyManager::class );
-		$key_manager->shouldReceive( 'generate_dek' )->andReturn( 'dek' );
-		$key_manager->shouldReceive( 'encrypt_dek' )->andReturn( [
-			'encrypted_dek' => 'x',
-			'dek_iv'        => 'y',
-		] );
+		$key_manager = $this->make_insert_key_manager();
 
 		$inserted_data = null;
 		$this->wpdb->shouldReceive( 'insert' )
@@ -796,15 +812,9 @@ class FormTest extends TestCase {
 
 		Functions\when( 'sanitize_title' )->returnArg();
 
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
 		$this->wpdb->shouldReceive( 'get_var' )->andReturn( null );
 
-		$key_manager = Mockery::mock( KeyManager::class );
-		$key_manager->shouldReceive( 'generate_dek' )->andReturn( 'dek' );
-		$key_manager->shouldReceive( 'encrypt_dek' )->andReturn( [
-			'encrypted_dek' => 'x',
-			'dek_iv'        => 'y',
-		] );
+		$key_manager = $this->make_insert_key_manager();
 
 		$inserted_data = null;
 		$this->wpdb->shouldReceive( 'insert' )

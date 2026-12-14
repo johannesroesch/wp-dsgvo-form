@@ -13,6 +13,7 @@ namespace WpDsgvoForm\Tests\Unit\Admin;
 
 use WpDsgvoForm\Admin\DataSubjectSearchPage;
 use WpDsgvoForm\Audit\AuditLogger;
+use WpDsgvoForm\Audit\AuditException;
 use WpDsgvoForm\Encryption\EncryptionService;
 use WpDsgvoForm\Tests\TestCase;
 use Brain\Monkey\Functions;
@@ -42,11 +43,13 @@ class DataSubjectSearchPageTest extends TestCase {
 
 		$this->encryption   = Mockery::mock( EncryptionService::class );
 		$this->audit_logger = Mockery::mock( AuditLogger::class );
+		$this->audit_logger->shouldReceive( 'require_log' )->byDefault()->andReturnNull();
 		$this->page         = new DataSubjectSearchPage( $this->encryption, $this->audit_logger );
 
 		// Mock wpdb for static model methods.
 		$this->wpdb         = Mockery::mock( 'wpdb' );
 		$this->wpdb->prefix = 'wp_';
+		$this->wpdb->last_error = '';
 		$GLOBALS['wpdb']    = $this->wpdb;
 
 		// Common WP function stubs.
@@ -141,7 +144,7 @@ class DataSubjectSearchPageTest extends TestCase {
 
 		// No $_POST at all.
 		$this->encryption->shouldNotReceive( 'calculate_email_lookup_hash' );
-		$this->audit_logger->shouldNotReceive( 'log' );
+		$this->audit_logger->shouldNotReceive( 'require_log' );
 
 		$output = $this->capture_render();
 
@@ -165,7 +168,7 @@ class DataSubjectSearchPageTest extends TestCase {
 		$_POST['subject_email']  = 'test@example.com';
 
 		$this->encryption->shouldNotReceive( 'calculate_email_lookup_hash' );
-		$this->audit_logger->shouldNotReceive( 'log' );
+		$this->audit_logger->shouldNotReceive( 'require_log' );
 
 		$output = $this->capture_render();
 
@@ -195,9 +198,9 @@ class DataSubjectSearchPageTest extends TestCase {
 
 		Functions\when( 'get_current_user_id' )->justReturn( 1 );
 
-		$this->audit_logger->shouldReceive( 'log' )
+		$this->audit_logger->shouldReceive( 'require_log' )
 			->once()
-			->andReturn( true );
+			->andReturnNull();
 
 		$output = $this->capture_render();
 
@@ -252,9 +255,9 @@ class DataSubjectSearchPageTest extends TestCase {
 
 	/**
 	 * @test
-	 * SEC-AUDIT-01: Every search is audit-logged with result count.
+	 * SEC-AUDIT-01: Every search receives a dedicated audit action with no search details.
 	 */
-	public function test_search_logs_audit_with_result_count(): void {
+	public function test_search_logs_dedicated_action_without_query_details(): void {
 		$this->stub_search_functions();
 
 		$_POST['_wpdsgvo_nonce'] = 'valid_nonce';
@@ -274,16 +277,10 @@ class DataSubjectSearchPageTest extends TestCase {
 		Functions\when( 'wp_date' )->justReturn( '20.04.2026 10:00' );
 		Functions\when( 'get_option' )->justReturn( 'Y-m-d' );
 
-		$this->audit_logger->shouldReceive( 'log' )
+		$this->audit_logger->shouldReceive( 'require_log' )
 			->once()
-			->with(
-				7,
-				'view',
-				null,
-				null,
-				\Mockery::on( fn( $msg ) => str_contains( $msg, '2 results' ) && str_contains( $msg, 'hash=' ) )
-			)
-			->andReturn( true );
+			->with( 7, 'data_subject_search' )
+			->andReturnNull();
 
 		$this->capture_render();
 	}
@@ -305,18 +302,165 @@ class DataSubjectSearchPageTest extends TestCase {
 
 		Functions\when( 'get_current_user_id' )->justReturn( 1 );
 
-		$this->audit_logger->shouldReceive( 'log' )
+		$this->audit_logger->shouldReceive( 'require_log' )
 			->once()
-			->with(
-				1,
-				'view',
-				null,
-				null,
-				\Mockery::on( fn( $msg ) => str_contains( $msg, '0 results' ) && str_contains( $msg, 'hash=' ) )
-			)
-			->andReturn( true );
+			->with( 1, 'data_subject_search' )
+			->andReturnNull();
 
 		$this->capture_render();
+	}
+
+	/**
+	 * @test
+	 * Failed mandatory auditing aborts the search before HMAC lookup or result access.
+	 */
+	public function test_search_fails_closed_when_audit_cannot_be_written(): void {
+		$this->stub_search_functions();
+		$_POST['_wpdsgvo_nonce'] = 'valid_nonce';
+		$_POST['subject_email']  = 'private@example.test';
+		Functions\when( 'get_current_user_id' )->justReturn( 7 );
+
+		$this->audit_logger->shouldReceive( 'require_log' )
+			->once()
+			->with( 7, 'data_subject_search' )
+			->andThrow( new AuditException( 'audit unavailable' ) );
+		$this->encryption->shouldNotReceive( 'calculate_email_lookup_hash' );
+		$this->wpdb->shouldNotReceive( 'prepare' );
+		$this->wpdb->shouldNotReceive( 'get_results' );
+
+		$output = $this->capture_render();
+
+		$this->assertStringContainsString( 'nicht sicher protokolliert werden konnte', $output );
+		$this->assertStringNotContainsString( 'private@example.test', $output );
+		$this->assertStringNotContainsString( '<hr>', $output );
+	}
+
+	/**
+	 * @test
+	 * A failure auditing a later result hides the entire result set before form metadata or IDs are rendered.
+	 */
+	public function test_search_hides_all_results_when_a_later_result_audit_fails(): void {
+		$this->stub_search_functions();
+		$_POST['_wpdsgvo_nonce'] = 'valid_nonce';
+		$_POST['subject_email']  = 'private@example.test';
+		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )->once()->andReturn( 'hash_private' );
+
+		$first  = $this->make_submission_row( 71, 10, '2026-04-20 10:00:00' );
+		$second = $this->make_submission_row( 72, 10, '2026-04-20 11:00:00' );
+		$second['is_restricted'] = '1';
+		$this->mock_submission_lookup(
+			'hash_private',
+			array( $first, $second ),
+			array(
+				71 => array( array( 'form_id' => 10, 'is_restricted' => false, 'deletion_pending' => false ) ),
+				72 => array( array( 'form_id' => 10, 'is_restricted' => true, 'deletion_pending' => false ) ),
+			)
+		);
+		Functions\when( 'get_current_user_id' )->justReturn( 7 );
+
+		$this->audit_logger->shouldReceive( 'require_log' )
+			->once()->with( 7, 'data_subject_search' )->andReturnNull();
+		$this->audit_logger->shouldReceive( 'require_log' )
+			->once()->with( 7, 'view', 71, 10 )->andReturnNull();
+		$this->audit_logger->shouldReceive( 'require_log' )
+			->once()->with( 7, 'view_restricted', 72, 10 )->andThrow( new AuditException( 'audit unavailable' ) );
+		$this->wpdb->shouldNotReceive( 'get_row' )->with( \Mockery::on( fn ( $sql ) => str_contains( $sql, 'dsgvo_forms' ) ), 'ARRAY_A' );
+
+		$output = $this->capture_render();
+
+		$this->assertStringContainsString( 'sicher geprüft und protokolliert', $output );
+		$this->assertStringNotContainsString( 'submission_id=71', $output );
+		$this->assertStringNotContainsString( 'submission_id=72', $output );
+		$this->assertStringNotContainsString( '<hr>', $output );
+	}
+
+	/**
+	 * @test
+	 * Pending deletion results are omitted and do not receive per-result audit events.
+	 */
+	public function test_search_omits_pending_deletion_without_result_audit(): void {
+		$this->stub_search_functions();
+		$_POST['_wpdsgvo_nonce'] = 'valid_nonce';
+		$_POST['subject_email']  = 'pending@example.test';
+		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )->once()->andReturn( 'hash_pending' );
+		$row = $this->make_submission_row( 81, 10, '2026-04-20 10:00:00' );
+		$row['deletion_pending'] = '1';
+		$this->mock_submission_lookup( 'hash_pending', array( $row ) );
+		Functions\when( 'get_current_user_id' )->justReturn( 7 );
+		$this->audit_logger->shouldReceive( 'require_log' )
+			->once()->with( 7, 'data_subject_search' )->andReturnNull();
+		$this->audit_logger->shouldNotReceive( 'require_log' )->with( 7, 'view', 81, 10 );
+
+		$output = $this->capture_render();
+
+		$this->assertStringContainsString( 'Löschungen in Bearbeitung werden nicht angezeigt', $output );
+		$this->assertStringNotContainsString( 'submission_id=81', $output );
+	}
+
+	/**
+	 * @test
+	 * A status change after result auditing aborts before form metadata or result IDs are output.
+	 */
+	public function test_search_revalidates_status_after_audit_before_output(): void {
+		$this->stub_search_functions();
+		$_POST['_wpdsgvo_nonce'] = 'valid_nonce';
+		$_POST['subject_email']  = 'private@example.test';
+		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )->once()->andReturn( 'hash_race' );
+		$row = $this->make_submission_row( 91, 10, '2026-04-20 10:00:00' );
+		$this->mock_submission_lookup(
+			'hash_race',
+			array( $row ),
+			array(
+				91 => array(
+					array( 'form_id' => 10, 'is_restricted' => false, 'deletion_pending' => false ),
+					array( 'form_id' => 10, 'is_restricted' => false, 'deletion_pending' => true ),
+				),
+			)
+		);
+		Functions\when( 'get_current_user_id' )->justReturn( 7 );
+		$this->audit_logger->shouldReceive( 'require_log' )->once()->with( 7, 'data_subject_search' )->andReturnNull();
+		$this->audit_logger->shouldReceive( 'require_log' )->once()->with( 7, 'view', 91, 10 )->andReturnNull();
+		$this->wpdb->shouldNotReceive( 'get_row' )->with( \Mockery::on( fn ( $sql ) => str_contains( $sql, 'dsgvo_forms' ) ), 'ARRAY_A' );
+
+		$output = $this->capture_render();
+
+		$this->assertStringContainsString( 'Suchergebnisse konnten nicht sicher geprüft', $output );
+		$this->assertStringNotContainsString( 'submission_id=91', $output );
+		$this->assertStringNotContainsString( 'private@example.test', $output );
+		$this->assertStringNotContainsString( '<hr>', $output );
+	}
+
+	/**
+	 * @test
+	 * A restriction raised after the per-result audit aborts before a stale visibility decision is rendered.
+	 */
+	public function test_search_revalidates_restriction_after_audit_before_output(): void {
+		$this->stub_search_functions();
+		$_POST['_wpdsgvo_nonce'] = 'valid_nonce';
+		$_POST['subject_email']  = 'private@example.test';
+		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )->once()->andReturn( 'hash_restricted_race' );
+		$row = $this->make_submission_row( 92, 10, '2026-04-20 10:00:00' );
+		$this->mock_submission_lookup(
+			'hash_restricted_race',
+			array( $row ),
+			array(
+				92 => array(
+					array( 'form_id' => 10, 'is_restricted' => false, 'deletion_pending' => false ),
+					array( 'form_id' => 10, 'is_restricted' => true, 'deletion_pending' => false ),
+				),
+			)
+		);
+		Functions\when( 'get_current_user_id' )->justReturn( 7 );
+		$this->audit_logger->shouldReceive( 'require_log' )->once()->with( 7, 'data_subject_search' )->andReturnNull();
+		$this->audit_logger->shouldReceive( 'require_log' )->once()->with( 7, 'view', 92, 10 )->andReturnNull();
+		$this->wpdb->shouldNotReceive( 'get_row' )->with( \Mockery::on( fn ( $sql ) => str_contains( $sql, 'dsgvo_forms' ) ), 'ARRAY_A' );
+
+		$output = $this->capture_render();
+
+		$this->assertStringContainsString( 'Suchergebnisse konnten nicht sicher geprüft', $output );
+		$this->assertStringNotContainsString( 'submission_id=92', $output );
+		$this->assertStringNotContainsString( 'private@example.test', $output );
+		$this->assertStringNotContainsString( '<hr>', $output );
 	}
 
 	// ──────────────────────────────────────────────
@@ -343,7 +487,7 @@ class DataSubjectSearchPageTest extends TestCase {
 		Functions\when( 'get_current_user_id' )->justReturn( 1 );
 		Functions\when( 'wp_date' )->justReturn( '20.04.2026 14:30' );
 		Functions\when( 'get_option' )->justReturn( 'Y-m-d' );
-		$this->audit_logger->shouldReceive( 'log' )->once()->andReturn( true );
+		$this->audit_logger->shouldReceive( 'require_log' )->byDefault()->andReturnNull();
 
 		$output = $this->capture_render();
 
@@ -385,7 +529,7 @@ class DataSubjectSearchPageTest extends TestCase {
 		Functions\when( 'wp_date' )->justReturn( '20.04.2026 10:00' );
 		Functions\when( 'get_option' )->justReturn( 'Y-m-d' );
 		Functions\when( '_n' )->returnArg();
-		$this->audit_logger->shouldReceive( 'log' )->once()->andReturn( true );
+		$this->audit_logger->shouldReceive( 'require_log' )->byDefault()->andReturnNull();
 
 		$output = $this->capture_render();
 
@@ -413,7 +557,7 @@ class DataSubjectSearchPageTest extends TestCase {
 		Functions\when( 'get_current_user_id' )->justReturn( 1 );
 		Functions\when( 'wp_date' )->justReturn( '20.04.2026 10:00' );
 		Functions\when( 'get_option' )->justReturn( 'Y-m-d' );
-		$this->audit_logger->shouldReceive( 'log' )->once()->andReturn( true );
+		$this->audit_logger->shouldReceive( 'require_log' )->byDefault()->andReturnNull();
 
 		$output = $this->capture_render();
 
@@ -441,7 +585,7 @@ class DataSubjectSearchPageTest extends TestCase {
 		Functions\when( 'get_current_user_id' )->justReturn( 1 );
 		Functions\when( 'wp_date' )->justReturn( '20.04.2026 10:00' );
 		Functions\when( 'get_option' )->justReturn( 'Y-m-d' );
-		$this->audit_logger->shouldReceive( 'log' )->once()->andReturn( true );
+		$this->audit_logger->shouldReceive( 'require_log' )->byDefault()->andReturnNull();
 
 		$output = $this->capture_render();
 
@@ -469,7 +613,7 @@ class DataSubjectSearchPageTest extends TestCase {
 		Functions\when( 'get_current_user_id' )->justReturn( 1 );
 		Functions\when( 'wp_date' )->justReturn( '20.04.2026 10:00' );
 		Functions\when( 'get_option' )->justReturn( 'Y-m-d' );
-		$this->audit_logger->shouldReceive( 'log' )->once()->andReturn( true );
+		$this->audit_logger->shouldReceive( 'require_log' )->byDefault()->andReturnNull();
 
 		$output = $this->capture_render();
 
@@ -497,7 +641,7 @@ class DataSubjectSearchPageTest extends TestCase {
 		Functions\when( 'get_current_user_id' )->justReturn( 1 );
 		Functions\when( 'wp_date' )->justReturn( '20.04.2026 10:00' );
 		Functions\when( 'get_option' )->justReturn( 'Y-m-d' );
-		$this->audit_logger->shouldReceive( 'log' )->once()->andReturn( true );
+		$this->audit_logger->shouldReceive( 'require_log' )->byDefault()->andReturnNull();
 
 		$output = $this->capture_render();
 
@@ -552,7 +696,7 @@ class DataSubjectSearchPageTest extends TestCase {
 		$this->mock_submission_lookup( 'hmac_hash_none', [] );
 
 		Functions\when( 'get_current_user_id' )->justReturn( 1 );
-		$this->audit_logger->shouldReceive( 'log' )->once()->andReturn( true );
+		$this->audit_logger->shouldReceive( 'require_log' )->byDefault()->andReturnNull();
 
 		$output = $this->capture_render();
 
@@ -580,7 +724,7 @@ class DataSubjectSearchPageTest extends TestCase {
 		Functions\when( 'get_current_user_id' )->justReturn( 1 );
 		Functions\when( 'wp_date' )->justReturn( '20.04.2026 10:00' );
 		Functions\when( 'get_option' )->justReturn( 'Y-m-d' );
-		$this->audit_logger->shouldReceive( 'log' )->once()->andReturn( true );
+		$this->audit_logger->shouldReceive( 'require_log' )->byDefault()->andReturnNull();
 
 		$output = $this->capture_render();
 
@@ -624,7 +768,7 @@ class DataSubjectSearchPageTest extends TestCase {
 	 * @param string  $expected_hash The expected HMAC hash.
 	 * @param array[] $rows          Submission row arrays.
 	 */
-	private function mock_submission_lookup( string $expected_hash, array $rows ): void {
+	private function mock_submission_lookup( string $expected_hash, array $rows, array $access_state_sequences = array() ): void {
 		$this->wpdb->shouldReceive( 'prepare' )
 			->with(
 				\Mockery::on( fn( $sql ) => str_contains( $sql, 'email_lookup_hash' ) && ! str_contains( $sql, 'LIMIT' ) ),
@@ -638,6 +782,40 @@ class DataSubjectSearchPageTest extends TestCase {
 				'ARRAY_A'
 			)
 			->andReturn( $rows ?: null );
+
+		foreach ( $rows as $row ) {
+			$id         = (int) $row['id'];
+			$access_sql = 'ACCESS_STATE_' . $id;
+			$default_state = array(
+				'form_id'                     => $row['form_id'],
+				'is_restricted'               => $row['is_restricted'] ?? '0',
+				'submission_deletion_pending' => $row['deletion_pending'] ?? '0',
+				'form_deletion_pending'       => $row['form_deletion_pending'] ?? '0',
+			);
+		$is_pending    = 1 === (int) $default_state['submission_deletion_pending'] || 1 === (int) $default_state['form_deletion_pending'];
+		$sequence      = $access_state_sequences[ $id ] ?? ( $is_pending ? array( $default_state ) : array( $default_state, $default_state ) );
+			$sequence = array_map(
+				static fn ( array $state ): array => array(
+					'form_id'                     => $state['form_id'],
+					'is_restricted'               => $state['is_restricted'] ?? false,
+					'submission_deletion_pending' => $state['submission_deletion_pending'] ?? $state['deletion_pending'] ?? false,
+					'form_deletion_pending'       => $state['form_deletion_pending'] ?? false,
+				),
+				$sequence
+			);
+			$this->wpdb->shouldReceive( 'prepare' )
+				->with(
+					\Mockery::on( static fn ( $sql ): bool => str_contains( $sql, 'deletion_pending' ) ),
+					$id
+				)
+				->andReturn( $access_sql );
+			$get_row = $this->wpdb->shouldReceive( 'get_row' )->with( $access_sql, 'ARRAY_A' );
+			if ( isset( $access_state_sequences[ $id ] ) ) {
+				$get_row->times( count( $sequence ) )->andReturn( ...$sequence );
+			} else {
+				$get_row->byDefault()->andReturn( ...$sequence );
+			}
+		}
 	}
 
 	/**
@@ -681,6 +859,9 @@ class DataSubjectSearchPageTest extends TestCase {
 			'consent_locale'       => null,
 			'consent_version_id'   => null,
 			'is_restricted'        => '0',
+			'deletion_pending'     => '0',
+			'crypto_version'       => '0',
+			'crypto_mac'           => null,
 		];
 	}
 
@@ -701,6 +882,9 @@ class DataSubjectSearchPageTest extends TestCase {
 			'retention_days'  => '90',
 			'encrypted_dek'   => 'enc_dek_data',
 			'dek_iv'          => 'iv_data',
+			'deletion_pending' => '0',
+			'crypto_version'  => '0',
+			'crypto_mac'      => null,
 			'legal_basis'     => 'consent',
 			'purpose'         => 'Kontaktanfrage',
 			'consent_text'    => 'Ich stimme zu',

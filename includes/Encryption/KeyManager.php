@@ -26,6 +26,16 @@ class KeyManager {
 	 */
 	private const HMAC_CONTEXT = 'dsgvo_form_lookup_hash_key';
 
+	/**
+	 * Purpose-specific context for public submission rate-limit identifiers.
+	 */
+	private const RATE_LIMIT_HMAC_CONTEXT = 'dsgvo_form_submission_rate_limit_key';
+
+	/**
+	 * Purpose-separated context for authenticated crypto-version headers.
+	 */
+	private const CRYPTO_HEADER_HMAC_CONTEXT = 'dsgvo_form_crypto_header_mac_key_v1';
+
 	private const CIPHER_METHOD = 'aes-256-gcm';
 	private const IV_LENGTH     = 12;
 	private const KEY_LENGTH    = 32;
@@ -98,6 +108,18 @@ class KeyManager {
 	 * @throws \RuntimeException If encryption fails.
 	 */
 	public function encrypt_dek( string $dek ): array {
+		return $this->encrypt_dek_with_aad( $dek, '' );
+	}
+
+	/**
+	 * Encrypts a DEK with the KEK and explicit additional authenticated data.
+	 *
+	 * @param string $dek Raw 32-byte DEK to encrypt.
+	 * @param string $aad Additional authenticated data.
+	 * @return array{encrypted_dek: string, dek_iv: string} Base64-encoded values.
+	 * @throws \RuntimeException If encryption fails.
+	 */
+	public function encrypt_dek_with_aad( string $dek, string $aad ): array {
 		if ( strlen( $dek ) !== self::KEY_LENGTH ) {
 			throw new \RuntimeException( 'DEK must be exactly 32 bytes.' );
 		}
@@ -113,7 +135,7 @@ class KeyManager {
 			OPENSSL_RAW_DATA,
 			$iv,
 			$tag,
-			'',
+			$aad,
 			self::TAG_LENGTH
 		);
 
@@ -136,6 +158,20 @@ class KeyManager {
 	 * @throws \RuntimeException If decryption fails or data is corrupted.
 	 */
 	public function decrypt_dek( string $encrypted_dek_base64, string $dek_iv_base64 ): string {
+		unset( $encrypted_dek_base64, $dek_iv_base64 );
+		throw new \RuntimeException( 'Unbound DEK decryption is disabled; authenticate the owning form header first.' );
+	}
+
+	/**
+	 * Decrypts a DEK using the KEK and explicit additional authenticated data.
+	 *
+	 * @param string $encrypted_dek_base64 Base64-encoded ciphertext+tag.
+	 * @param string $dek_iv_base64        Base64-encoded IV.
+	 * @param string $aad                  Additional authenticated data.
+	 * @return string Raw 32-byte DEK.
+	 * @throws \RuntimeException If decryption fails or data is corrupted.
+	 */
+	private function decrypt_dek_with_aad( string $encrypted_dek_base64, string $dek_iv_base64, string $aad ): string {
 		$kek = $this->get_kek();
 
 		$encrypted_with_tag = base64_decode( $encrypted_dek_base64, true );
@@ -166,7 +202,8 @@ class KeyManager {
 			$kek,
 			OPENSSL_RAW_DATA,
 			$iv,
-			$tag
+			$tag,
+			$aad
 		);
 
 		if ( false === $dek ) {
@@ -177,6 +214,45 @@ class KeyManager {
 		}
 
 		return $dek;
+	}
+
+	/**
+	 * Encrypts a form DEK using its explicit crypto version and form-ID AAD.
+	 *
+	 * @param int    $form_id Form primary key.
+	 * @param string $dek     Raw 32-byte DEK.
+	 * @param int    $version Explicit form crypto_version.
+	 * @return array{encrypted_dek: string, dek_iv: string, crypto_mac: string} Base64-encoded authenticated values.
+	 */
+	public function encrypt_form_dek( int $form_id, string $dek, int $version = CryptoContext::AAD_VERSION ): array {
+		if ( CryptoContext::AAD_VERSION !== $version ) {
+			throw new \RuntimeException( 'New form DEK wrappers must use crypto version 1.' );
+		}
+
+		$wrapped               = $this->encrypt_dek_with_aad( $dek, CryptoContext::form_dek_wrapper( $form_id, $version ) );
+		$wrapped['crypto_mac'] = ( new CryptoAuthenticator( $this ) )->form_mac(
+			$form_id,
+			$version,
+			$wrapped['encrypted_dek'],
+			$wrapped['dek_iv']
+		);
+
+		return $wrapped;
+	}
+
+	/**
+	 * Decrypts a form DEK using its explicit crypto version and form-ID AAD.
+	 *
+	 * @param int    $form_id            Form primary key.
+	 * @param string $encrypted_dek      Base64-encoded wrapped DEK.
+	 * @param string $dek_iv             Base64-encoded IV.
+	 * @param int    $version            Explicit form crypto_version.
+	 * @return string Raw 32-byte DEK.
+	 */
+	public function decrypt_form_dek( int $form_id, string $encrypted_dek, string $dek_iv, int $version, string $crypto_mac ): string {
+		( new CryptoAuthenticator( $this ) )->verify_form_mac( $form_id, $version, $encrypted_dek, $dek_iv, $crypto_mac );
+
+		return $this->decrypt_dek_with_aad( $encrypted_dek, $dek_iv, CryptoContext::form_dek_wrapper( $form_id, $version ) );
 	}
 
 	/**
@@ -211,6 +287,82 @@ class KeyManager {
 	}
 
 	/**
+	 * Calculates a purpose-separated HMAC identifier for a form/IP rate limit.
+	 *
+	 * This deliberately uses a key derived with a context different from the
+	 * email lookup HMAC key. The raw IP is only present in memory while deriving
+	 * the transient key and is not stored.
+	 *
+	 * @param int    $form_id Form ID to keep rate limits independent per form.
+	 * @param string $ip      Resolved client IP address.
+	 * @return string Hex-encoded HMAC-SHA256 identifier.
+	 */
+	public function calculate_rate_limit_hash( int $form_id, string $ip ): string {
+		$rate_limit_key = hash_hmac( 'sha256', self::RATE_LIMIT_HMAC_CONTEXT, $this->get_kek(), true );
+		$message        = 'form:' . $form_id . "\0ip:" . $ip;
+
+		return hash_hmac( 'sha256', $message, $rate_limit_key );
+	}
+
+	/**
+	 * Runs an in-memory AES-GCM round trip without exposing an unbound decrypt API.
+	 *
+	 * Used by administrative health checks; the temporary wrapper never leaves
+	 * this method and is not associated with a persisted row.
+	 *
+	 * @return bool True when the generated DEK round-trips unchanged.
+	 * @throws \RuntimeException If the KEK is unavailable or verification fails.
+	 */
+	public function self_test(): bool {
+		$dek      = $this->generate_dek();
+		$verified = '';
+
+		try {
+			$wrapped  = $this->encrypt_dek( $dek );
+			$verified = $this->decrypt_dek_with_aad( $wrapped['encrypted_dek'], $wrapped['dek_iv'], '' );
+
+			if ( ! hash_equals( $dek, $verified ) ) {
+				throw new \RuntimeException( 'Encryption self-test verification failed.' );
+			}
+
+			return true;
+		} finally {
+			if ( function_exists( 'sodium_memzero' ) ) {
+				sodium_memzero( $dek );
+				if ( '' !== $verified ) {
+					sodium_memzero( $verified );
+				}
+			}
+		}
+	}
+
+	/**
+	 * Derives the dedicated header-authentication key from the configured KEK.
+	 *
+	 * @return string Raw 32-byte MAC key.
+	 */
+	public function derive_crypto_header_mac_key(): string {
+		return $this->derive_crypto_header_mac_key_from_kek( $this->get_kek() );
+	}
+
+	/**
+	 * Derives the dedicated header-authentication key from an explicit KEK.
+	 *
+	 * Used by KEK rotation while the new key is not yet configured in wp-config.php.
+	 *
+	 * @param string $kek Raw 32-byte KEK.
+	 * @return string Raw 32-byte MAC key.
+	 * @throws \RuntimeException If the KEK is invalid.
+	 */
+	public function derive_crypto_header_mac_key_from_kek( string $kek ): string {
+		if ( strlen( $kek ) !== self::KEY_LENGTH ) {
+			throw new \RuntimeException( 'KEK must be exactly 32 bytes.' );
+		}
+
+		return hash_hmac( 'sha256', self::CRYPTO_HEADER_HMAC_CONTEXT, $kek, true );
+	}
+
+	/**
 	 * Decrypts a DEK using an explicit KEK (for key rotation).
 	 *
 	 * Unlike decrypt_dek(), this accepts the KEK directly instead of
@@ -225,6 +377,21 @@ class KeyManager {
 	 * @security-critical SEC-SOLL-02 — KEK rotation support
 	 */
 	public function decrypt_dek_with_kek( string $kek, string $encrypted_dek_base64, string $dek_iv_base64 ): string {
+		unset( $kek, $encrypted_dek_base64, $dek_iv_base64 );
+		throw new \RuntimeException( 'Unbound DEK decryption is disabled; authenticate the owning form header first.' );
+	}
+
+	/**
+	 * Decrypts a DEK using an explicit KEK and AAD (for version-aware rotation).
+	 *
+	 * @param string $kek                  Raw 32-byte KEK.
+	 * @param string $encrypted_dek_base64 Base64-encoded ciphertext+tag.
+	 * @param string $dek_iv_base64        Base64-encoded IV.
+	 * @param string $aad                  Additional authenticated data.
+	 * @return string Raw 32-byte DEK.
+	 * @throws \RuntimeException If decryption fails or data is corrupted.
+	 */
+	private function decrypt_dek_with_kek_and_aad( string $kek, string $encrypted_dek_base64, string $dek_iv_base64, string $aad ): string {
 		if ( strlen( $kek ) !== self::KEY_LENGTH ) {
 			throw new \RuntimeException( 'KEK must be exactly 32 bytes.' );
 		}
@@ -257,7 +424,8 @@ class KeyManager {
 			$kek,
 			OPENSSL_RAW_DATA,
 			$iv,
-			$tag
+			$tag,
+			$aad
 		);
 
 		if ( false === $dek ) {
@@ -268,6 +436,30 @@ class KeyManager {
 		}
 
 		return $dek;
+	}
+
+	/**
+	 * Decrypts a form DEK using an explicit KEK and stored crypto version.
+	 *
+	 * @param string $kek             Raw 32-byte KEK.
+	 * @param int    $form_id         Form primary key.
+	 * @param string $encrypted_dek   Base64-encoded wrapped DEK.
+	 * @param string $dek_iv          Base64-encoded IV.
+	 * @param int    $version         Explicit form crypto_version.
+	 * @return string Raw 32-byte DEK.
+	 */
+	public function decrypt_form_dek_with_kek( string $kek, int $form_id, string $encrypted_dek, string $dek_iv, int $version, string $crypto_mac ): string {
+		if ( CryptoContext::LEGACY_VERSION === $version ) {
+			( new CryptoAuthenticator( $this ) )->require_migration_guard_with_kek( $kek );
+		}
+		( new CryptoAuthenticator( $this ) )->verify_form_mac_with_kek( $kek, $form_id, $version, $encrypted_dek, $dek_iv, $crypto_mac );
+
+		return $this->decrypt_dek_with_kek_and_aad(
+			$kek,
+			$encrypted_dek,
+			$dek_iv,
+			CryptoContext::form_dek_wrapper( $form_id, $version )
+		);
 	}
 
 	/**
@@ -284,6 +476,19 @@ class KeyManager {
 	 * @security-critical SEC-SOLL-02 — KEK rotation support
 	 */
 	public function encrypt_dek_with_kek( string $kek, string $dek ): array {
+		return $this->encrypt_dek_with_kek_and_aad( $kek, $dek, '' );
+	}
+
+	/**
+	 * Encrypts a DEK using an explicit KEK and AAD (for version-aware rotation).
+	 *
+	 * @param string $kek Raw 32-byte KEK.
+	 * @param string $dek Raw 32-byte DEK.
+	 * @param string $aad Additional authenticated data.
+	 * @return array{encrypted_dek: string, dek_iv: string} Base64-encoded values.
+	 * @throws \RuntimeException If encryption fails.
+	 */
+	public function encrypt_dek_with_kek_and_aad( string $kek, string $dek, string $aad ): array {
 		if ( strlen( $kek ) !== self::KEY_LENGTH ) {
 			throw new \RuntimeException( 'KEK must be exactly 32 bytes.' );
 		}
@@ -302,7 +507,7 @@ class KeyManager {
 			OPENSSL_RAW_DATA,
 			$iv,
 			$tag,
-			'',
+			$aad,
 			self::TAG_LENGTH
 		);
 
@@ -314,6 +519,32 @@ class KeyManager {
 			'encrypted_dek' => base64_encode( $ciphertext . $tag ),
 			'dek_iv'        => base64_encode( $iv ),
 		);
+	}
+
+	/**
+	 * Encrypts a form DEK using an explicit KEK and stored crypto version.
+	 *
+	 * @param string $kek     Raw 32-byte KEK.
+	 * @param int    $form_id Form primary key.
+	 * @param string $dek     Raw 32-byte DEK.
+	 * @param int    $version Explicit form crypto_version.
+	 * @return array{encrypted_dek: string, dek_iv: string, crypto_mac: string} Base64-encoded authenticated values.
+	 */
+	public function encrypt_form_dek_with_kek( string $kek, int $form_id, string $dek, int $version ): array {
+		if ( CryptoContext::AAD_VERSION !== $version ) {
+			throw new \RuntimeException( 'New form DEK wrappers must use crypto version 1.' );
+		}
+
+		$wrapped               = $this->encrypt_dek_with_kek_and_aad( $kek, $dek, CryptoContext::form_dek_wrapper( $form_id, $version ) );
+		$wrapped['crypto_mac'] = ( new CryptoAuthenticator( $this ) )->form_mac_with_kek(
+			$kek,
+			$form_id,
+			$version,
+			$wrapped['encrypted_dek'],
+			$wrapped['dek_iv']
+		);
+
+		return $wrapped;
 	}
 
 	/**

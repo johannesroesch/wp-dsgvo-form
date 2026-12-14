@@ -18,6 +18,8 @@ namespace WpDsgvoForm\Admin;
 defined( 'ABSPATH' ) || exit;
 
 use WpDsgvoForm\Audit\AuditLogger;
+use WpDsgvoForm\Audit\AuditException;
+use WpDsgvoForm\Auth\AccessControl;
 use WpDsgvoForm\Encryption\EncryptionService;
 use WpDsgvoForm\Encryption\KeyManager;
 use WpDsgvoForm\Models\Form;
@@ -66,9 +68,11 @@ class DataSubjectSearchPage {
 			);
 		}
 
-		$email       = '';
-		$submissions = null;
-		$searched    = false;
+		$email           = '';
+		$submissions     = null;
+		$searched        = false;
+		$search_error    = '';
+		$pending_omitted = false;
 
 		if (
 			isset( $_POST['_wpdsgvo_nonce'] )
@@ -82,22 +86,29 @@ class DataSubjectSearchPage {
 				: '';
 
 			if ( '' !== $email && is_email( $email ) ) {
-				$searched    = true;
-				$lookup_hash = $this->encryption->calculate_email_lookup_hash( $email );
-				$submissions = Submission::find_by_email_lookup_hash( $lookup_hash );
+				try {
+					// No email, hash, or result details enter the audit record.
+					$this->audit_logger->require_log( get_current_user_id(), 'data_subject_search' );
+				} catch ( AuditException $error ) {
+					$email        = '';
+					$search_error = __( 'Die Suche wurde abgebrochen, weil sie nicht sicher protokolliert werden konnte.', 'wp-dsgvo-form' );
+				}
 
-				// SEC-AUDIT-01: Log every data subject search for accountability.
-				$this->audit_logger->log(
-					get_current_user_id(),
-					'view',
-					null,
-					null,
-					sprintf(
-						'Data subject search (Art. 15/17 DSGVO): %d results, hash=%s',
-						count( $submissions ),
-						substr( $lookup_hash, 0, 12 ) . '...'
-					)
-				);
+				if ( '' === $search_error ) {
+					$lookup_hash = $this->encryption->calculate_email_lookup_hash( $email );
+					$searched    = true;
+					$submissions = Submission::find_by_email_lookup_hash( $lookup_hash );
+					$prepared    = $this->prepare_search_results( $submissions, get_current_user_id() );
+					if ( null === $prepared ) {
+						$email        = '';
+						$searched     = false;
+						$submissions  = null;
+						$search_error = __( 'Die Suchergebnisse konnten nicht sicher geprüft und protokolliert werden.', 'wp-dsgvo-form' );
+					} else {
+						$submissions     = $prepared['submissions'];
+						$pending_omitted = $prepared['pending_omitted'];
+					}
+				}
 			}
 		}
 
@@ -133,16 +144,31 @@ class DataSubjectSearchPage {
 				<?php submit_button( __( 'Suchen', 'wp-dsgvo-form' ), 'primary', 'submit', true ); ?>
 			</form>
 
+			<?php if ( '' !== $search_error ) : ?>
+				<div class="notice notice-error inline" style="margin-top:1rem;">
+					<p><?php echo esc_html( $search_error ); ?></p>
+				</div>
+			<?php endif; ?>
+
 			<?php if ( $searched ) : ?>
 				<hr>
 
 				<?php if ( empty( $submissions ) ) : ?>
 					<div class="notice notice-info inline" style="margin-top:1rem;">
 						<p>
-							<?php esc_html_e( 'Keine Einsendungen fuer diese E-Mail-Adresse gefunden.', 'wp-dsgvo-form' ); ?>
+							<?php if ( $pending_omitted ) : ?>
+								<?php esc_html_e( 'Keine Einsendungen verfügbar. Löschungen in Bearbeitung werden nicht angezeigt.', 'wp-dsgvo-form' ); ?>
+							<?php else : ?>
+								<?php esc_html_e( 'Keine Einsendungen fuer diese E-Mail-Adresse gefunden.', 'wp-dsgvo-form' ); ?>
+							<?php endif; ?>
 						</p>
 					</div>
 				<?php else : ?>
+					<?php if ( $pending_omitted ) : ?>
+						<div class="notice notice-info inline" style="margin-top:1rem;">
+							<p><?php esc_html_e( 'Löschungen in Bearbeitung werden nicht angezeigt.', 'wp-dsgvo-form' ); ?></p>
+						</div>
+					<?php endif; ?>
 					<h2>
 						<?php
 						printf(
@@ -207,6 +233,67 @@ class DataSubjectSearchPage {
 			<?php endif; ?>
 		</div>
 		<?php
+	}
+
+	/**
+	 * Hides pending rows and audit-logs every result before it is displayed.
+	 *
+	 * @param Submission[] $submissions Search results.
+	 * @param int          $user_id     Current user ID.
+	 * @return array{submissions: Submission[], pending_omitted: bool}|null
+	 */
+	private function prepare_search_results( array $submissions, int $user_id ): ?array {
+		$access_control  = new AccessControl();
+		$visible         = array();
+		$events          = array();
+		$pending_omitted = false;
+
+		foreach ( $submissions as $submission ) {
+			$state = $access_control->get_submission_access_state( $submission->id );
+			if ( null === $state ) {
+				return null;
+			}
+			if ( $state['deletion_pending'] || $submission->deletion_pending ) {
+				$pending_omitted = true;
+				continue;
+			}
+
+			$submission->is_restricted    = $state['is_restricted'];
+			$submission->deletion_pending = false;
+			$visible[]                    = $submission;
+			$events[]                     = array(
+				'action'        => $state['is_restricted'] ? 'view_restricted' : 'view',
+				'submission_id' => $submission->id,
+				'form_id'       => $state['form_id'],
+				'is_restricted' => $state['is_restricted'],
+			);
+		}
+
+		try {
+			foreach ( $events as $event ) {
+				$this->audit_logger->require_log( $user_id, $event['action'], $event['submission_id'], $event['form_id'] );
+			}
+		} catch ( AuditException $error ) {
+			return null;
+		}
+
+		foreach ( $events as $event ) {
+			$state = $access_control->get_submission_access_state( $event['submission_id'] );
+			if (
+				null === $state
+				|| $state['deletion_pending']
+				|| $state['form_id'] !== $event['form_id']
+				|| $state['is_restricted'] !== $event['is_restricted']
+				|| ! current_user_can( 'dsgvo_form_manage' )
+			) {
+				return null;
+			}
+		}
+
+		return array(
+			'submissions'     => $visible,
+			'pending_omitted' => $pending_omitted,
+		);
 	}
 
 	/**

@@ -10,6 +10,8 @@ declare(strict_types=1);
 namespace WpDsgvoForm\Tests\Unit\Admin;
 
 use WpDsgvoForm\Admin\AdminMenu;
+use WpDsgvoForm\Audit\AuditException;
+use WpDsgvoForm\Audit\AuditLogger;
 use WpDsgvoForm\ServiceContainer;
 use WpDsgvoForm\Tests\TestCase;
 use Brain\Monkey\Actions;
@@ -336,33 +338,53 @@ class AdminMenuTest extends TestCase {
 	/**
 	 * @test
 	 */
-	public function test_render_submission_list_page_routes_to_view_and_handles_not_found(): void {
+	public function test_render_submission_list_page_routes_to_view_and_fails_closed_on_audit_error(): void {
 		$this->stub_admin_functions();
 
 		// Additional stubs needed by SubmissionViewPage.
 		Functions\when( 'sanitize_text_field' )->returnArg();
+		Functions\when( 'user_can' )->justReturn( true );
+		Functions\when( 'get_current_user_id' )->justReturn( 1 );
 
-		// Mock wpdb so Submission::find returns null.
+		// Access status and payload load, then mandatory view auditing fails closed.
 		$wpdb         = \Mockery::mock( 'wpdb' );
 		$wpdb->prefix = 'wp_';
-		$wpdb->shouldReceive( 'prepare' )->andReturn( '' );
-		$wpdb->shouldReceive( 'get_row' )->andReturn( null );
+		$wpdb->shouldReceive( 'prepare' )->andReturnUsing(
+			static fn ( string $sql, ...$args ): string => str_contains( $sql, 'submission_deletion_pending' ) ? 'ACCESS_STATE' : 'PAYLOAD'
+		);
+		$wpdb->last_error = '';
+		$wpdb->shouldReceive( 'get_row' )->with( 'ACCESS_STATE', ARRAY_A )->twice()->andReturn(
+			array( 'form_id' => '10', 'is_restricted' => '0', 'submission_deletion_pending' => '0', 'form_deletion_pending' => '0' )
+		);
+		$wpdb->shouldReceive( 'get_row' )->with( 'PAYLOAD', ARRAY_A )->once()->andReturn(
+			array(
+				'id' => '42', 'form_id' => '10', 'encrypted_data' => 'fixture-ciphertext',
+				'iv' => 'fixture-iv', 'auth_tag' => 'fixture-tag', 'submitted_at' => '2026-01-01 00:00:00',
+				'is_read' => '1', 'is_restricted' => '0', 'deletion_pending' => '0',
+				'crypto_version' => '0', 'crypto_mac' => null,
+			)
+		);
 		$GLOBALS['wpdb'] = $wpdb;
+		$_SERVER['REQUEST_METHOD'] = 'GET';
+		$_POST = array();
+		$audit_logger = \Mockery::mock( AuditLogger::class );
+		$this->container->shouldReceive( 'audit_logger' )->once()->andReturn( $audit_logger );
+		$audit_logger->shouldReceive( 'require_log' )->once()->with( 1, 'view', 42, 10 )->andThrow( new AuditException( 'audit unavailable' ) );
 
-		$_GET['action']        = 'view';
-		$_GET['submission_id'] = '42';
+		$_GET = array( 'action' => 'view', 'submission_id' => '42' );
 
-		// SubmissionViewPage should call wp_die when submission not found.
+		// The routed detail view must stop before decrypting or emitting payload.
 		Functions\expect( 'wp_die' )
 			->once()
-			->with( 'Einsendung nicht gefunden.' )
+			->with( 'Der Zugriff konnte nicht protokolliert werden. Die Einsendung wird daher nicht angezeigt.', 500 )
 			->andReturnUsing(
 				function (): never {
-					throw new \RuntimeException( 'wp_die: not found' );
+					throw new \RuntimeException( 'wp_die: audit failed' );
 				}
 			);
 
 		$this->expectException( \RuntimeException::class );
+		$this->expectExceptionMessage( 'wp_die: audit failed' );
 
 		$menu = new AdminMenu( $this->container );
 		$menu->render_submission_list_page();
@@ -523,7 +545,8 @@ class AdminMenuTest extends TestCase {
 			}
 		);
 		Functions\when( 'sanitize_text_field' )->returnArg();
-
+		Functions\when( 'user_can' )->justReturn( true );
+		Functions\when( 'get_current_user_id' )->justReturn( 1 );
 		// Mock wpdb for FormListPage.
 		$wpdb         = \Mockery::mock( 'wpdb' );
 		$wpdb->prefix = 'wp_';
@@ -600,18 +623,28 @@ class AdminMenuTest extends TestCase {
 		);
 
 		// Backslash-injected action and do params.
-		$_GET['action'] = 'VIEW\\';
-		$_GET['do']     = 'EXPORT\\';
+		$_GET = array( 'action' => 'VIEW\\', 'do' => 'EXPORT\\', 'submission_id' => '42' );
+		$_POST                     = array();
+		$_SERVER['REQUEST_METHOD'] = 'GET';
 
 		// sanitize_key('VIEW\\') → 'view', sanitize_key('EXPORT\\') → 'export'
 		// This would call SubmissionViewPage::handle_export() which needs many mocks.
 		// Instead, we verify the routing check passes by mocking the expected chain.
 		Functions\when( 'sanitize_text_field' )->returnArg();
+		Functions\when( 'user_can' )->justReturn( true );
+		Functions\when( 'get_current_user_id' )->justReturn( 1 );
+		Functions\when( 'check_admin_referer' )->justReturn( 1 );
 
 		$wpdb         = \Mockery::mock( 'wpdb' );
 		$wpdb->prefix = 'wp_';
-		$wpdb->shouldReceive( 'prepare' )->andReturn( '' );
-		$wpdb->shouldReceive( 'get_row' )->andReturn( null );
+		$wpdb->shouldReceive( 'prepare' )->andReturnUsing(
+			static fn ( string $sql, ...$args ): string => str_contains( $sql, 'submission_deletion_pending' ) ? 'ACCESS_STATE' : 'PAYLOAD'
+		);
+		$wpdb->last_error = '';
+		$wpdb->shouldReceive( 'get_row' )->with( 'ACCESS_STATE', ARRAY_A )->once()->andReturn(
+			array( 'form_id' => '10', 'is_restricted' => '0', 'submission_deletion_pending' => '0', 'form_deletion_pending' => '0' )
+		);
+		$wpdb->shouldReceive( 'get_row' )->with( 'PAYLOAD', ARRAY_A )->once()->andReturn( null );
 		$GLOBALS['wpdb'] = $wpdb;
 
 		Functions\when( 'get_current_user_id' )->justReturn( 1 );
@@ -649,11 +682,25 @@ class AdminMenuTest extends TestCase {
 			}
 		);
 		Functions\when( 'sanitize_text_field' )->returnArg();
+		Functions\when( 'user_can' )->justReturn( true );
+		Functions\when( 'get_current_user_id' )->justReturn( 1 );
 
 		$wpdb         = \Mockery::mock( 'wpdb' );
 		$wpdb->prefix = 'wp_';
-		$wpdb->shouldReceive( 'prepare' )->andReturn( '' );
-		$wpdb->shouldReceive( 'get_row' )->andReturn( null );
+		$wpdb->shouldReceive( 'prepare' )->andReturnUsing( static fn ( string $sql ): string => $sql );
+		$wpdb->last_error = '';
+		$wpdb->shouldReceive( 'get_row' )->andReturnUsing(
+			static function ( string $sql ) {
+				return str_contains( $sql, 'submission_deletion_pending' )
+					? array(
+						'form_id'                     => '10',
+						'is_restricted'               => '0',
+						'submission_deletion_pending' => '0',
+						'form_deletion_pending'       => '0',
+					)
+					: null;
+			}
+		);
 		$GLOBALS['wpdb'] = $wpdb;
 
 		// UPPERCASE 'VIEW' + backslash should sanitize to 'view'.

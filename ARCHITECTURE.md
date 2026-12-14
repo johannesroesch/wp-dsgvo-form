@@ -355,6 +355,8 @@ Form-DEKs werden in `dsgvo_forms.encrypted_dek` und `dek_iv` abgelegt. Einsendun
 
 ### 3.3 Speicherformat der Einsendungen
 
+Persistierte Kryptodaten tragen eine explizite Version und einen KEK-abgeleiteten MAC; neue V1-Daten binden den Datensatzkontext zusätzlich als GCM-AAD ein. Bestehende V0-Payloads bleiben unverändert und werden nur nach einer explizit gestarteten, abgeschlossenen Header-MAC-Migration gelesen. Diese Migration setzt eine zuvor extern verifizierte Integritäts-Baseline voraus. Ihr Fingerprint verifiziert keine historische Unverändertheit vor diesem vertrauenswürdigen Ausgangspunkt. Ohne gültigen Migrations-Guard werden V0-Daten nicht entschlüsselt; unbekannte Versionen und Authentifizierungsfehler führen nie zu einem V0-Fallback.
+
 `EncryptionService::encrypt()` liefert separat base64-kodierte Werte für Ciphertext, 12-Byte-IV und 16-Byte-GCM-Tag. Sie werden in `dsgvo_submissions.encrypted_data`, `iv` und `auth_tag` gespeichert. Die Formularfelder werden zuvor als JSON serialisiert und mit dem entschlüsselten Form-DEK verschlüsselt.
 
 ### 3.4 Verschlüsselungsablauf
@@ -581,20 +583,17 @@ _honeypot:      (muss leer sein)
 files[upload]:  (Datei)
 ```
 
-**Validierungsreihenfolge:**
-1. Nonce prüfen (`wp_verify_nonce`)
-2. Honeypot prüfen (muss leer sein)
-3. CAPTCHA-Token verifizieren (fail-closed, 5s Timeout)
-4. Formular aktiv prüfen
-5. Consent-Text in aktueller Locale vorhanden? (fail-closed)
-6. Pflichtfelder + Feldtyp-Validierung
-7. Datei-Upload-Validierung (MIME, Größe)
-8. Einwilligungs-Checkbox prüfen (Hard-Block bei legal_basis = 'consent')
-9. Verschlüsseln + speichern
-10. `expires_at` berechnen: `submitted_at + retention_days`
-11. `email_lookup_hash` generieren (falls E-Mail-Feld vorhanden)
-12. E-Mail-Benachrichtigung senden
-13. Response: `201 { success: true, message: "..." }`
+**Aktuelle Verarbeitungsreihenfolge:**
+1. Verschlüsselungsschlüssel-Verfügbarkeit prüfen; bei fehlendem oder ungültigem Schlüssel fail-closed antworten.
+2. Request-Parameter und Formular laden, dann den formularspezifischen Nonce prüfen. Vor erfolgreicher Nonce-Prüfung werden weder IP aufgelöst noch Rate-Limit-Zustände gelesen oder geschrieben.
+3. Einen kurzen InnoDB-Preflight ausführen: Formular unter Row-Lock frisch laden und Aktiv-/Löschstatus prüfen. Bei `legal_basis = 'consent'` außerdem die erforderliche Checkbox, Locale und Consent-Version prüfen.
+4. Nur bei gültiger Einwilligung die Rate-Limit-Snapshot-Daten anhand eines HMAC-Pseudonyms lesen. Bei Vertragsformularen (`legal_basis = 'contract'`) erfolgen keine IP-Auflösung, HMAC-Bildung oder Rate-Transient-Zugriffe. Preflight committen und den Row-Lock freigeben.
+5. CAPTCHA-Token verifizieren, sofern CAPTCHA für Formular und Installation aktiviert ist (fail-closed, 5s Timeout). Der externe Request läuft außerhalb des Formular-Row-Locks.
+6. Honeypot, Pflichtfelder und Feldtypen prüfen und Eingaben validieren/sanitisieren; Uploads nach MIME und Größe validieren.
+7. Eine neue Transaktion starten, Formular und Consent erneut sperren und prüfen und mit dem Preflight-Snapshot vergleichen. Bei zwischenzeitlicher Änderung mit `409 Conflict` abbrechen; weder Submission noch Rate-Zähler werden gespeichert.
+8. Submission- und Datei-IDs innerhalb der Transaktion reservieren. Payloads mit expliziter Crypto-Version, row-kontextgebundenem AES-256-GCM/AAD und MAC-authentisierten Headern verschlüsseln.
+9. Submission- und Dateizeilen vervollständigen und gemeinsam committen. Erst nach erfolgreichem Commit den consent-only Rate-Transient-Zähler aktualisieren. Dieser Zähler ist Best-Effort-Anti-Abuse, keine Authentisierung oder harte Kontingentgarantie; ein Fehler beim Zähler-Backend macht eine gespeicherte Einsendung nicht rückgängig.
+10. E-Mail-Benachrichtigung senden und `201 { success: true, message: "..." }` zurückgeben.
 
 #### `GET /forms/{id}/config` — Formular-Konfiguration (gecacht)
 
@@ -1056,8 +1055,6 @@ class CaptchaVerifier {
 
 ## 10. Spam-Schutz
 
-**Kein IP-basiertes Rate-Limiting** — nicht DSGVO-konform (auch gehashte IPs sind personenbezogene Daten, DPO-Finding).
-
 Spam-Schutz besteht aus drei Schichten:
 
 | Schicht | Mechanismus | Implementierung |
@@ -1065,6 +1062,8 @@ Spam-Schutz besteht aus drei Schichten:
 | 1 | CAPTCHA | Externer Service (konfigurierbar) |
 | 2 | WordPress Nonce | `wp_nonce_field('dsgvo_form_submit_' . $formId)` |
 | 3 | Honeypot-Feld | CSS `display:none`; Server prüft: muss leer sein |
+
+Zusätzlich gibt es eine **Best-Effort-Anti-Abuse-Drosselung** von standardmäßig fünf erfolgreich committeten Einsendungen pro formularbezogenem HMAC-Identifier. Sie ist keine Authentisierung, Autorisierung oder harte Sicherheits-/Verfügbarkeitsgarantie. Sie wird ausschließlich für `legal_basis = 'consent'` nach erfolgreicher Nonce-, Checkbox-, Locale- und Consent-Versionsprüfung eingesetzt. Vertragsformulare lösen keine IP-Auflösung aus und berühren keine Rate-Transienten. Der zweckgetrennte HMAC-SHA-256-Identifier wird aus Formular-ID und aufgelöster Client-IP mit einem separaten KEK-abgeleiteten Schlüssel gebildet. Dieser Identifier ist ein pseudonymes Datum; Roh-IP und User-Agent werden weder gespeichert noch protokolliert. Der Transient hat eine **logische TTL von 300 Sekunden ab erfolgreicher Zähleraktualisierung**; die physische Bereinigung kann abhängig vom Backend später erfolgen. Ein fehlgeschlagener Zähler-Schreibzugriff nach Submission-Commit macht die gespeicherte Einsendung nicht rückgängig. Diese technische Beschreibung ist keine pauschale Datenschutz- oder Rechtsfreigabe; DPO-/Legal-Bewertung und Transparenz bleiben gesondert erforderlich.
 
 ```html
 <!-- Honeypot (im SSR-Output) -->
@@ -1359,8 +1358,8 @@ Server-seitig, Offset-basiert. 20 Submissions/Seite. Export > 50 als WP-Cron Bac
 | WP-User-System statt eigenem Auth | Bewährt, sicher, keine eigene Session-Verwaltung | Auftraggeber + Security-Expert (UX-Expert-Vorschlag abgelehnt) |
 | `wp_dsgvo_form_reader` + `wp_dsgvo_form_supervisor` | Zwei-Rollen-Modell mit DSGVO-Safeguards | Auftraggeber + Security-Expert |
 | Separate Consent-Versions-Tabelle | Saubere Versionierung, FK aus Submissions, Locale-Dimension | DPO (Legal-Expert-JSON-Vorschlag abgelehnt) |
-| Kein IP-basiertes Rate-Limiting | Nicht DSGVO-konform (auch gehashte IPs) | DPO + Performance-Expert |
-| CAPTCHA + Nonce + Honeypot für Spam | DSGVO-konformer Spam-Schutz ohne personenbezogene Daten | Security-Expert + DPO |
+| Consent-only HMAC-Transient als Best-Effort-Rate-Limit | Nur nach gültiger Nonce und Einwilligung; Vertragsgrundlage berührt keine IP-/Transient-Daten; 300 Sekunden logische TTL; keine Roh-IP und keine harte Quoten-/Auth-Garantie | Architekturentscheidung; keine pauschale DPO-/Legal-Rechtsfreigabe |
+| CAPTCHA + Nonce + Honeypot für Spam | Spam-Schutzschichten ohne persistente Einsender-IP; getrennte consent-only HMAC-Drosselung ist pseudonymes Datum und separat bewertet | Security-Expert + DPO |
 | Server-Side Rendering für Block | SEO, kein React-Hydration, CAPTCHA einfacher | Performance-Expert |
 | Frontend Vanilla JS statt React | < 5 KB vs. 40+ KB, kein React-Overhead für statische Formulare | Performance-Expert |
 | Custom Tables statt Post Meta | Performance, Foreign Keys, strukturierte Daten | Performance-Expert |

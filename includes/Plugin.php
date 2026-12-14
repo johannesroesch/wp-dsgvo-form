@@ -58,6 +58,8 @@ final class Plugin {
 
 		// Ensure recipient/front-end requests also see the processing columns.
 		add_action( 'init', array( Activator::class, 'maybe_migrate_submission_processing_schema' ) );
+		add_action( 'init', array( Activator::class, 'maybe_migrate_deletion_schema' ) );
+		add_action( 'init', array( Activator::class, 'maybe_migrate_crypto_mac_schema' ) );
 	}
 
 	/**
@@ -80,13 +82,14 @@ final class Plugin {
 		if ( ! current_user_can( 'manage_options' ) ) {
 			return;
 		}
+		$example_key = base64_encode( random_bytes( 32 ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- Base64 is the required wp-config text encoding for 32 random encryption-key bytes; shown only to manage_options users and never logged.
 		?>
 		<div class="notice notice-error">
 			<p>
 				<strong><?php esc_html_e( 'WP DSGVO Form:', 'wp-dsgvo-form' ); ?></strong>
 				<?php esc_html_e( 'Bitte definieren Sie DSGVO_FORM_ENCRYPTION_KEY in Ihrer wp-config.php:', 'wp-dsgvo-form' ); ?>
 			</p>
-			<pre>define( 'DSGVO_FORM_ENCRYPTION_KEY', '<?php echo esc_html( base64_encode( random_bytes( 32 ) ) ); ?>' );</pre>
+			<pre>define( 'DSGVO_FORM_ENCRYPTION_KEY', '<?php echo esc_html( $example_key ); ?>' );</pre>
 		</div>
 		<?php
 	}
@@ -131,9 +134,10 @@ final class Plugin {
 
 		// LEGAL-F01: WordPress Privacy Data Exporter/Eraser (Art. 15 + 17 DSGVO).
 		// Runs OUTSIDE is_admin() — privacy filters fire during WP-CLI and REST contexts too.
-		$file_handler    = new Upload\FileHandler( $container->encryption() );
-		$deleter         = new Api\SubmissionDeleter( $file_handler );
-		$privacy_handler = new Privacy\PrivacyHandler( $container->encryption(), $deleter, $container->audit_logger() );
+		$file_handler     = new Upload\FileHandler( $container->encryption() );
+		$deletion_service = new Submission\DeletionCoordinator( $file_handler, $container->audit_logger() );
+		$deleter          = new Api\SubmissionDeleter( $file_handler, $deletion_service );
+		$privacy_handler  = new Privacy\PrivacyHandler( $container->encryption(), $deleter, $container->audit_logger() );
 		$privacy_handler->register();
 	}
 
@@ -191,10 +195,11 @@ final class Plugin {
 		);
 		$submit->register();
 
-		$deleter         = new Api\SubmissionDeleter( $file_handler );
-		$access_control  = new Auth\AccessControl();
-		$audit_logger    = new Audit\AuditLogger();
-		$delete_endpoint = new Api\SubmissionDeleteEndpoint( $deleter, $access_control, $audit_logger );
+		$access_control   = new Auth\AccessControl();
+		$audit_logger     = new Audit\AuditLogger();
+		$deletion_service = new Submission\DeletionCoordinator( $file_handler, $audit_logger );
+		$deleter          = new Api\SubmissionDeleter( $file_handler, $deletion_service );
+		$delete_endpoint  = new Api\SubmissionDeleteEndpoint( $deleter, $access_control, $audit_logger );
 		$delete_endpoint->register();
 	}
 
@@ -214,16 +219,17 @@ final class Plugin {
 	 * @return void
 	 */
 	public function cleanup_expired_submissions(): void {
-		$key_manager  = new Encryption\KeyManager();
-		$encryption   = new Encryption\EncryptionService( $key_manager );
-		$file_handler = new Upload\FileHandler( $encryption );
-		$deleter      = new Api\SubmissionDeleter( $file_handler );
+		$key_manager      = new Encryption\KeyManager();
+		$encryption       = new Encryption\EncryptionService( $key_manager );
+		$file_handler     = new Upload\FileHandler( $encryption );
+		$audit_logger     = new Audit\AuditLogger();
+		$deletion_service = new Submission\DeletionCoordinator( $file_handler, $audit_logger );
+		$deleter          = new Api\SubmissionDeleter( $file_handler, $deletion_service );
 
 		$deleter->delete_expired();
 
 		// SEC-AUDIT-04: Anonymize IP addresses older than 90 days.
 		// SEC-AUDIT-03: Delete audit entries older than 1 year.
-		$audit_logger = new Audit\AuditLogger();
 		$audit_logger->cleanup_ip_addresses();
 		$audit_logger->cleanup_old_entries();
 	}

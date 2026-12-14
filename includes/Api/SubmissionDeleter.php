@@ -11,7 +11,8 @@ namespace WpDsgvoForm\Api;
 
 defined( 'ABSPATH' ) || exit;
 
-use WpDsgvoForm\Models\Submission;
+use WpDsgvoForm\Audit\AuditLogger;
+use WpDsgvoForm\Submission\DeletionCoordinator;
 use WpDsgvoForm\Upload\FileHandler;
 
 /**
@@ -31,10 +32,10 @@ use WpDsgvoForm\Upload\FileHandler;
  */
 class SubmissionDeleter {
 
-	private FileHandler $file_handler;
+	private DeletionCoordinator $coordinator;
 
-	public function __construct( FileHandler $file_handler ) {
-		$this->file_handler = $file_handler;
+	public function __construct( FileHandler $file_handler, ?DeletionCoordinator $coordinator = null ) {
+		$this->coordinator = $coordinator ?? new DeletionCoordinator( $file_handler, new AuditLogger() );
 	}
 
 	/**
@@ -46,19 +47,13 @@ class SubmissionDeleter {
 	 * @return bool True if the DB record was deleted.
 	 */
 	public function delete( int $submission_id ): bool {
-		$file_paths = $this->get_file_paths( $submission_id );
-
-		foreach ( $file_paths as $file_path ) {
-			$this->file_handler->delete_file( $file_path );
-		}
-
-		return Submission::delete( $submission_id );
+		return $this->coordinator->delete_submission( $submission_id );
 	}
 
 	/**
 	 * Deletes expired submissions with cascading file cleanup.
 	 *
-	 * Wraps Submission::delete_expired() and handles physical file removal.
+	 * Delegates expiry cleanup to the shared coordinator.
 	 *
 	 * @param int $batch_size Max submissions per batch (default 200).
 	 * @return array{count: int, file_paths: string[]} Deleted count and cleaned file paths.
@@ -66,32 +61,10 @@ class SubmissionDeleter {
 	 * @privacy-relevant SEC-DSGVO-08 — Automatische Loeschung nach Aufbewahrungsfrist
 	 */
 	public function delete_expired( int $batch_size = 200 ): array {
-		$result = Submission::delete_expired( $batch_size );
-
-		foreach ( $result['file_paths'] as $file_path ) {
-			$this->file_handler->delete_file( $file_path );
-		}
-
-		return $result;
-	}
-
-	/**
-	 * Fetches file paths for a submission from the files table.
-	 *
-	 * @param int $submission_id The submission ID.
-	 * @return string[] Relative file paths within the upload directory.
-	 */
-	private function get_file_paths( int $submission_id ): array {
-		global $wpdb;
-		$table = Submission::get_files_table_name();
-
-		$result = $wpdb->get_col(
-			$wpdb->prepare(
-				"SELECT file_path FROM `{$table}` WHERE submission_id = %d",
-				$submission_id
-			)
+		$count = $this->coordinator->delete_expired( $batch_size );
+		return array(
+			'count'      => $count,
+			'file_paths' => array(),
 		);
-
-		return $result ? $result : array();
 	}
 }

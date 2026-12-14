@@ -68,8 +68,8 @@ class PluginTest extends TestCase {
 			)
 		);
 
-		// Block, recipient rewrite/admin-bar hooks and processing-schema check.
-		Actions\expectAdded( 'init' )->times( 4 );
+		// Block registration, recipient rewrite/admin-bar hooks, and three schema migrations.
+		Actions\expectAdded( 'init' )->times( 6 );
 		Actions\expectAdded( 'rest_api_init' )->once();
 		Actions\expectAdded( 'dsgvo_form_cleanup' )->once();
 
@@ -155,8 +155,8 @@ class PluginTest extends TestCase {
 			)
 		);
 
-		// Block, recipient rewrite/admin-bar hooks and processing-schema check.
-		Actions\expectAdded( 'init' )->times( 4 );
+		// Block registration, recipient rewrite/admin-bar hooks, and three schema migrations.
+		Actions\expectAdded( 'init' )->times( 6 );
 		Actions\expectAdded( 'rest_api_init' )->once();
 		Actions\expectAdded( 'dsgvo_form_cleanup' )->once();
 

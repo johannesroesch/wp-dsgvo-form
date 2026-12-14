@@ -19,6 +19,7 @@ namespace WpDsgvoForm\Tests\Unit\Upload;
 
 use WpDsgvoForm\Upload\FileHandler;
 use WpDsgvoForm\Encryption\EncryptionService;
+use WpDsgvoForm\Encryption\KeyManager;
 use WpDsgvoForm\Tests\TestCase;
 use Brain\Monkey\Functions;
 use Mockery;
@@ -36,6 +37,10 @@ class FileHandlerTest extends TestCase {
 		parent::setUp();
 
 		$this->encryption = Mockery::mock( EncryptionService::class );
+		if ( ! defined( 'DSGVO_FORM_ENCRYPTION_KEY' ) ) {
+			define( 'DSGVO_FORM_ENCRYPTION_KEY', base64_encode( str_repeat( "\x01", 32 ) ) );
+		}
+		$this->encryption->shouldReceive( 'get_key_manager' )->byDefault()->andReturn( new KeyManager() );
 		$this->handler    = new FileHandler( $this->encryption );
 
 		$this->tmp_dir = sys_get_temp_dir() . '/dsgvo-fh-test-' . uniqid();
@@ -118,6 +123,66 @@ class FileHandlerTest extends TestCase {
 		);
 	}
 
+	/**
+	 * Returns a valid test-only row-bound upload context.
+	 *
+	 * @return array{form_id: int, submission_id: int, file_id: int, field_id: int, form_crypto_version: int, form_crypto_mac: string}
+	 */
+	private function upload_crypto_context( int $form_id = 1, int $submission_id = 42, int $file_id = 11, int $field_id = 2, int $form_crypto_version = 0 ): array {
+		return array(
+			'form_id'             => $form_id,
+			'submission_id'       => $submission_id,
+			'file_id'             => $file_id,
+			'field_id'            => $field_id,
+			'form_crypto_version' => $form_crypto_version,
+			'form_crypto_mac'     => str_repeat( 'a', 64 ),
+		);
+	}
+
+	/**
+	 * Adapts legacy upload-validation fixtures to the authenticated context now required by FileHandler.
+	 *
+	 * @param array<string, mixed> $file $_FILES fixture.
+	 * @param array<string, string> $allowed_mimes Allowed MIME fixture.
+	 * @param array<string, mixed>|null $crypto_context Optional explicit row-bound context.
+	 * @return array<string, mixed>
+	 */
+	private function handle_upload_with_context( array $file, int $form_id, string $encrypted_form_dek, string $form_dek_iv, array $allowed_mimes = array(), int $max_size = 0, ?array $crypto_context = null ): array {
+		return $this->handler->handle_upload(
+			$file,
+			$form_id,
+			$encrypted_form_dek,
+			$form_dek_iv,
+			$allowed_mimes,
+			$max_size,
+			$crypto_context ?? $this->upload_crypto_context( $form_id )
+		);
+	}
+
+	/**
+	 * Creates authenticated file metadata for decryption fixtures.
+	 *
+	 * @param string $blob Packed encrypted-file fixture.
+	 * @param string $blob Packed encrypted-file fixture.
+	 * @return array<string, mixed>
+	 */
+	private function file_decryption_context( string $blob, int $form_id = 1, int $submission_id = 42, int $file_id = 11, int $field_id = 2, string $original_name = 'test.pdf', string $mime_type = 'application/pdf', int $file_size = 13 ): array {
+		return array(
+			'form_id'             => $form_id,
+			'submission_id'       => $submission_id,
+			'file_id'             => $file_id,
+			'field_id'            => $field_id,
+			'form_crypto_version' => 0,
+			'form_crypto_mac'     => str_repeat( 'a', 64 ),
+			'file_crypto_version' => 1,
+			'file_crypto_mac'     => str_repeat( 'b', 64 ),
+			'crypto_cipher_hash'  => hash( 'sha256', $blob ),
+			'original_name'       => $original_name,
+			'mime_type'           => $mime_type,
+			'file_size'           => $file_size,
+		);
+	}
+
 	// ──────────────────────────────────────────────────
 	// Upload error validation
 	// ──────────────────────────────────────────────────
@@ -129,7 +194,7 @@ class FileHandlerTest extends TestCase {
 		$this->expectException( \RuntimeException::class );
 		$this->expectExceptionMessage( 'Invalid file upload data.' );
 
-		$this->handler->handle_upload(
+		$this->handle_upload_with_context(
 			array( 'name' => 'test.pdf', 'size' => 100, 'tmp_name' => '/tmp/x' ),
 			1,
 			'enc-dek',
@@ -144,7 +209,7 @@ class FileHandlerTest extends TestCase {
 		$this->expectException( \RuntimeException::class );
 		$this->expectExceptionMessage( 'File exceeds server upload limit.' );
 
-		$this->handler->handle_upload(
+		$this->handle_upload_with_context(
 			array( 'name' => 'test.pdf', 'size' => 100, 'tmp_name' => '/tmp/x', 'error' => UPLOAD_ERR_INI_SIZE ),
 			1,
 			'enc-dek',
@@ -159,7 +224,7 @@ class FileHandlerTest extends TestCase {
 		$this->expectException( \RuntimeException::class );
 		$this->expectExceptionMessage( 'No file was uploaded.' );
 
-		$this->handler->handle_upload(
+		$this->handle_upload_with_context(
 			array( 'name' => 'test.pdf', 'size' => 0, 'tmp_name' => '', 'error' => UPLOAD_ERR_NO_FILE ),
 			1,
 			'enc-dek',
@@ -174,7 +239,7 @@ class FileHandlerTest extends TestCase {
 		$this->expectException( \RuntimeException::class );
 		$this->expectExceptionMessage( 'File was only partially uploaded.' );
 
-		$this->handler->handle_upload(
+		$this->handle_upload_with_context(
 			array( 'name' => 'test.pdf', 'size' => 100, 'tmp_name' => '/tmp/x', 'error' => UPLOAD_ERR_PARTIAL ),
 			1,
 			'enc-dek',
@@ -196,7 +261,7 @@ class FileHandlerTest extends TestCase {
 		$this->expectException( \RuntimeException::class );
 		$this->expectExceptionMessage( 'File size exceeds' );
 
-		$this->handler->handle_upload(
+		$this->handle_upload_with_context(
 			array( 'name' => 'big.pdf', 'size' => 10 * 1024 * 1024, 'tmp_name' => '/tmp/x', 'error' => UPLOAD_ERR_OK ),
 			1,
 			'enc-dek',
@@ -214,7 +279,7 @@ class FileHandlerTest extends TestCase {
 		$this->expectException( \RuntimeException::class );
 		$this->expectExceptionMessage( 'File size exceeds' );
 
-		$this->handler->handle_upload(
+		$this->handle_upload_with_context(
 			array( 'name' => 'test.pdf', 'tmp_name' => '/tmp/x', 'error' => UPLOAD_ERR_OK ),
 			1,
 			'enc-dek',
@@ -234,7 +299,7 @@ class FileHandlerTest extends TestCase {
 		$this->expectException( \RuntimeException::class );
 		$this->expectExceptionMessage( 'File size exceeds' );
 
-		$this->handler->handle_upload(
+		$this->handle_upload_with_context(
 			array( 'name' => 'huge.pdf', 'size' => 25 * 1024 * 1024, 'tmp_name' => '/tmp/x', 'error' => UPLOAD_ERR_OK ),
 			1,
 			'enc-dek',
@@ -259,7 +324,7 @@ class FileHandlerTest extends TestCase {
 		$this->expectException( \RuntimeException::class );
 		$this->expectExceptionMessage( 'Invalid filename.' );
 
-		$this->handler->handle_upload(
+		$this->handle_upload_with_context(
 			array( 'name' => '...', 'size' => 100, 'tmp_name' => '/tmp/x', 'error' => UPLOAD_ERR_OK ),
 			1,
 			'enc-dek',
@@ -278,7 +343,7 @@ class FileHandlerTest extends TestCase {
 		$this->expectException( \RuntimeException::class );
 		$this->expectExceptionMessage( 'disallowed double extension' );
 
-		$this->handler->handle_upload(
+		$this->handle_upload_with_context(
 			array( 'name' => 'malware.php.jpg', 'size' => 100, 'tmp_name' => '/tmp/x', 'error' => UPLOAD_ERR_OK ),
 			1,
 			'enc-dek',
@@ -297,7 +362,7 @@ class FileHandlerTest extends TestCase {
 		$this->expectException( \RuntimeException::class );
 		$this->expectExceptionMessage( 'disallowed double extension' );
 
-		$this->handler->handle_upload(
+		$this->handle_upload_with_context(
 			array( 'name' => 'payload.phar.pdf', 'size' => 100, 'tmp_name' => '/tmp/x', 'error' => UPLOAD_ERR_OK ),
 			1,
 			'enc-dek',
@@ -327,7 +392,7 @@ class FileHandlerTest extends TestCase {
 		$this->expectException( \RuntimeException::class );
 		$this->expectExceptionMessage( 'Upload failed: test stop' );
 
-		$this->handler->handle_upload(
+		$this->handle_upload_with_context(
 			array( 'name' => 'file.backup.pdf', 'size' => 13, 'tmp_name' => $tmp_file, 'error' => UPLOAD_ERR_OK ),
 			1,
 			'enc-dek',
@@ -353,7 +418,7 @@ class FileHandlerTest extends TestCase {
 		$this->expectException( \RuntimeException::class );
 		$this->expectExceptionMessage( 'File type is not allowed' );
 
-		$this->handler->handle_upload(
+		$this->handle_upload_with_context(
 			array( 'name' => 'virus.exe', 'size' => 100, 'tmp_name' => '/tmp/x', 'error' => UPLOAD_ERR_OK ),
 			1,
 			'enc-dek',
@@ -381,7 +446,7 @@ class FileHandlerTest extends TestCase {
 		$this->expectExceptionMessage( 'does not match its extension' );
 
 		// Only allow PDF — finfo will detect JPEG.
-		$this->handler->handle_upload(
+		$this->handle_upload_with_context(
 			array( 'name' => 'fake.pdf', 'size' => 14, 'tmp_name' => $tmp_file, 'error' => UPLOAD_ERR_OK ),
 			1,
 			'enc-dek',
@@ -416,7 +481,7 @@ class FileHandlerTest extends TestCase {
 		$this->expectException( \RuntimeException::class );
 		$this->expectExceptionMessage( 'Upload failed: Upload directory is not writable.' );
 
-		$this->handler->handle_upload(
+		$this->handle_upload_with_context(
 			array( 'name' => 'document.pdf', 'size' => 13, 'tmp_name' => $tmp_file, 'error' => UPLOAD_ERR_OK ),
 			1,
 			'enc-dek',
@@ -445,7 +510,7 @@ class FileHandlerTest extends TestCase {
 	 */
 	public function test_delete_file_throws_on_backslash_traversal(): void {
 		$this->expectException( \RuntimeException::class );
-		$this->expectExceptionMessage( 'directory traversal not allowed' );
+		$this->expectExceptionMessage( 'Invalid file path: an absolute or malformed path is not allowed.' );
 
 		$this->handler->delete_file( '..\\..\\windows\\system32' );
 	}
@@ -472,14 +537,41 @@ class FileHandlerTest extends TestCase {
 
 	/**
 	 * @test
-	 * @security-relevant SEC-FILE-09 — Returns false for non-existent file
+	 * @security-relevant SEC-FILE-09 — Missing file inside valid plugin storage is a successful retry
 	 */
-	public function test_delete_file_returns_false_for_nonexistent_file(): void {
+	public function test_delete_file_returns_true_for_missing_file_inside_plugin_storage(): void {
+		$this->mock_upload_dir();
+		$base = $this->tmp_dir . '/dsgvo-form-files';
+		mkdir( $base . '/1', 0755, true );
+
+		$result = $this->handler->delete_file( '1/already-removed.enc' );
+
+		$this->assertTrue( $result );
+	}
+
+	/**
+	 * @test
+	 * @security-relevant SEC-FILE-11 — Symlink path into an external file is rejected without touching its target.
+	 */
+	public function test_delete_file_rejects_symlink_and_preserves_external_target(): void {
 		$this->mock_upload_dir();
 
-		$result = $this->handler->delete_file( 'nonexistent/file.enc' );
+		$base = $this->tmp_dir . '/dsgvo-form-files';
+		mkdir( $base . '/1', 0755, true );
+		$outside_file = $this->tmp_dir . '/outside-secret.enc';
+		file_put_contents( $outside_file, 'must remain untouched' );
+		$link = $base . '/1/linked.enc';
+		$this->assertTrue( symlink( $outside_file, $link ) );
 
-		$this->assertFalse( $result );
+		try {
+			$this->handler->delete_file( '1/linked.enc' );
+			$this->fail( 'A symlink leaving the approved plugin storage must be rejected.' );
+		} catch ( \RuntimeException $exception ) {
+			$this->assertStringContainsString( 'symbolic links are not allowed', $exception->getMessage() );
+		}
+
+		$this->assertFileExists( $outside_file );
+		$this->assertSame( 'must remain untouched', file_get_contents( $outside_file ) );
 	}
 
 	/**
@@ -586,7 +678,8 @@ class FileHandlerTest extends TestCase {
 			'1/nonexistent/file.enc',
 			'key',
 			'dek',
-			'iv'
+			'iv',
+			$this->file_decryption_context( '', 1, 42, 11, 2 )
 		);
 	}
 
@@ -602,7 +695,8 @@ class FileHandlerTest extends TestCase {
 		mkdir( $sub_dir, 0755, true );
 
 		// Blob too short: needs > 28 bytes (12 IV + 16 tag + 1 ciphertext).
-		file_put_contents( $sub_dir . '/corrupted.enc', str_repeat( "\x00", 10 ) );
+		$blob = str_repeat( "\x00", 10 );
+		file_put_contents( $sub_dir . '/corrupted.enc', $blob );
 
 		$this->expectException( \RuntimeException::class );
 		$this->expectExceptionMessage( 'too short' );
@@ -611,7 +705,8 @@ class FileHandlerTest extends TestCase {
 			'1/hash/corrupted.enc',
 			'key',
 			'dek',
-			'iv'
+			'iv',
+			$this->file_decryption_context( $blob, 1, 42, 11, 2 )
 		);
 	}
 
@@ -634,7 +729,8 @@ class FileHandlerTest extends TestCase {
 
 		file_put_contents( $sub_dir . '/file.enc', $blob );
 
-		$this->encryption->shouldReceive( 'decrypt_file' )
+		$context = $this->file_decryption_context( $blob, 1, 42, 11, 2, 'test.pdf', 'application/pdf', 123 );
+		$this->encryption->shouldReceive( 'decrypt_file_versioned' )
 			->once()
 			->with(
 				base64_encode( $ciphertext ),
@@ -642,7 +738,20 @@ class FileHandlerTest extends TestCase {
 				base64_encode( $tag ),
 				'file-key-b64',
 				'form-dek-b64',
-				'dek-iv-b64'
+				'dek-iv-b64',
+				1,
+				42,
+				11,
+				2,
+				0,
+				$context['form_crypto_mac'],
+				1,
+				$context['file_crypto_mac'],
+				$context['crypto_cipher_hash'],
+				'1/hash123/file.enc',
+				$context['original_name'],
+				$context['mime_type'],
+				$context['file_size']
 			)
 			->andReturn( 'Decrypted document content' );
 
@@ -650,10 +759,71 @@ class FileHandlerTest extends TestCase {
 			'1/hash123/file.enc',
 			'file-key-b64',
 			'form-dek-b64',
-			'dek-iv-b64'
+			'dek-iv-b64',
+			$context
 		);
 
 		$this->assertSame( 'Decrypted document content', $result );
+	}
+
+	/**
+	 * @test
+	 * @security-relevant File decryption forwards explicit form/submission/field versions.
+	 */
+	public function test_get_decrypted_file_forwards_versioned_crypto_context(): void {
+		$this->mock_upload_dir();
+
+		$base    = $this->tmp_dir . '/dsgvo-form-files';
+		$sub_dir = $base . '/7/hashv1';
+		mkdir( $sub_dir, 0755, true );
+		$ciphertext = 'ciphertext';
+		$iv         = str_repeat( "\x03", 12 );
+		$tag        = str_repeat( "\x04", 16 );
+		file_put_contents( $sub_dir . '/file.enc', $ciphertext . $iv . $tag );
+
+		$context = array(
+			'form_id'             => 7,
+			'submission_id'       => 41,
+			'file_id'             => 51,
+			'field_id'            => 12,
+			'form_crypto_version' => 0,
+			'form_crypto_mac'     => str_repeat( 'a', 64 ),
+			'file_crypto_version' => 1,
+			'file_crypto_mac'     => str_repeat( 'b', 64 ),
+			'crypto_cipher_hash'  => hash( 'sha256', $ciphertext . $iv . $tag ),
+			'original_name'       => 'document.pdf',
+			'mime_type'           => 'application/pdf',
+			'file_size'           => 2048,
+		);
+		$this->encryption->shouldReceive( 'decrypt_file_versioned' )
+			->once()
+			->with(
+				base64_encode( $ciphertext ),
+				base64_encode( $iv ),
+				base64_encode( $tag ),
+				'file-key',
+				'form-dek',
+				'form-dek-iv',
+				7,
+				41,
+				51,
+				12,
+				0,
+				$context['form_crypto_mac'],
+				1,
+				$context['file_crypto_mac'],
+				$context['crypto_cipher_hash'],
+				'7/hashv1/file.enc',
+				$context['original_name'],
+				$context['mime_type'],
+				$context['file_size']
+			)
+			->andReturn( 'versioned file content' );
+
+		$this->assertSame(
+			'versioned file content',
+			$this->handler->get_decrypted_file( '7/hashv1/file.enc', 'file-key', 'form-dek', 'form-dek-iv', $context )
+		);
 	}
 
 	// ──────────────────────────────────────────────────
@@ -710,19 +880,21 @@ class FileHandlerTest extends TestCase {
 
 		Functions\when( 'wp_generate_password' )->justReturn( 'abcdef1234567890' );
 
-		$this->encryption->shouldReceive( 'encrypt_file' )
+		$crypto_context = $this->upload_crypto_context( 1, 42, 31, 2, 0 );
+		$this->encryption->shouldReceive( 'encrypt_file_versioned' )
 			->once()
-			->with( $jpeg_content, 'enc-dek-b64', 'dek-iv-b64' )
+			->with( $jpeg_content, 'enc-dek-b64', 'dek-iv-b64', 1, 42, 31, 2, 0, $crypto_context['form_crypto_mac'], 1 )
 			->andReturn(
 				array(
 					'encrypted_content' => base64_encode( 'ciphertext-data' ),
 					'iv'                => base64_encode( str_repeat( "\x01", 12 ) ),
 					'tag'               => base64_encode( str_repeat( "\x02", 16 ) ),
 					'encrypted_key'     => 'file-encrypted-key-b64',
+					'crypto_version'    => 1,
 				)
 			);
 
-		$result = $this->handler->handle_upload(
+		$result = $this->handle_upload_with_context(
 			array(
 				'name'     => 'photo.jpg',
 				'type'     => 'image/jpeg',
@@ -732,7 +904,10 @@ class FileHandlerTest extends TestCase {
 			),
 			1,
 			'enc-dek-b64',
-			'dek-iv-b64'
+			'dek-iv-b64',
+			array(),
+			0,
+			$crypto_context
 		);
 
 		// Verify return structure.
@@ -741,11 +916,14 @@ class FileHandlerTest extends TestCase {
 		$this->assertArrayHasKey( 'mime_type', $result );
 		$this->assertArrayHasKey( 'file_size', $result );
 		$this->assertArrayHasKey( 'encrypted_key', $result );
+		$this->assertArrayHasKey( 'crypto_mac', $result );
+		$this->assertArrayHasKey( 'crypto_cipher_hash', $result );
 
 		$this->assertSame( 'photo.jpg', $result['original_name'] );
 		$this->assertSame( 'image/jpeg', $result['mime_type'] );
 		$this->assertSame( strlen( $jpeg_content ), $result['file_size'] );
 		$this->assertSame( 'file-encrypted-key-b64', $result['encrypted_key'] );
+		$this->assertMatchesRegularExpression( '/^[a-f0-9]{64}$/', $result['crypto_mac'] );
 
 		// Verify temp plaintext file was cleaned up (SEC-FILE-07).
 		$this->assertContains( $tmp_uploaded, $deleted_files );
@@ -755,6 +933,80 @@ class FileHandlerTest extends TestCase {
 		$this->assertDirectoryExists( $base );
 		$encrypted_path = $base . '/' . $result['file_path'];
 		$this->assertFileExists( $encrypted_path );
+		$this->assertSame( hash( 'sha256', file_get_contents( $encrypted_path ) ), $result['crypto_cipher_hash'] );
+	}
+
+	/**
+	 * @test
+	 * @security-relevant Versioned file encryption receives the reserved row/field context.
+	 */
+	public function test_handle_upload_uses_versioned_crypto_context(): void {
+		$this->mock_upload_dir();
+
+		$tmp_uploaded = $this->tmp_dir . '/wp-upload-v1.jpg';
+		$jpeg_content = "\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00";
+		file_put_contents( $tmp_uploaded, $jpeg_content );
+		Functions\when( 'size_format' )->justReturn( '5 MB' );
+		Functions\when( 'sanitize_file_name' )->justReturn( 'photo.jpg' );
+		Functions\expect( 'wp_check_filetype_and_ext' )->andReturn( array( 'type' => 'image/jpeg', 'ext' => 'jpg' ) );
+		Functions\expect( 'wp_handle_upload' )->andReturn( array(
+			'file' => $tmp_uploaded,
+			'url'  => 'http://example.com/uploads/photo.jpg',
+			'type' => 'image/jpeg',
+		) );
+		Functions\when( 'wp_delete_file' )->alias(
+			static function ( string $path ): void {
+				if ( file_exists( $path ) ) {
+					unlink( $path );
+				}
+			}
+		);
+		Functions\when( 'wp_mkdir_p' )->alias(
+			static function ( string $dir ): bool {
+				return is_dir( $dir ) || mkdir( $dir, 0755, true );
+			}
+		);
+		Functions\when( 'wp_generate_password' )->justReturn( 'v1file1234567890' );
+
+		$context = array(
+			'form_id'             => 7,
+			'submission_id'       => 41,
+			'file_id'             => 51,
+			'field_id'            => 12,
+			'form_crypto_version' => 0,
+			'form_crypto_mac'     => str_repeat( 'a', 64 ),
+		);
+		$this->encryption->shouldReceive( 'encrypt_file_versioned' )
+			->once()
+			->with( $jpeg_content, 'form-dek', 'form-dek-iv', 7, 41, 51, 12, 0, $context['form_crypto_mac'], 1 )
+			->andReturn( array(
+				'encrypted_content' => base64_encode( 'encrypted-v1' ),
+				'iv'                => base64_encode( str_repeat( "\x01", 12 ) ),
+				'tag'               => base64_encode( str_repeat( "\x02", 16 ) ),
+				'encrypted_key'     => 'wrapped-file-dek',
+				'crypto_version'    => 1,
+			) );
+
+		$result = $this->handle_upload_with_context(
+			array(
+				'name'     => 'photo.jpg',
+				'type'     => 'image/jpeg',
+				'tmp_name' => $tmp_uploaded,
+				'error'    => UPLOAD_ERR_OK,
+				'size'     => strlen( $jpeg_content ),
+			),
+			7,
+			'form-dek',
+			'form-dek-iv',
+			array(),
+			0,
+			$context
+		);
+
+		$this->assertSame( 1, $result['crypto_version'] );
+		$this->assertSame( 'wrapped-file-dek', $result['encrypted_key'] );
+		$this->assertMatchesRegularExpression( '/^[a-f0-9]{64}$/', $result['crypto_mac'] );
+		$this->assertMatchesRegularExpression( '/^[a-f0-9]{64}$/', $result['crypto_cipher_hash'] );
 	}
 
 	/**
@@ -792,12 +1044,13 @@ class FileHandlerTest extends TestCase {
 			}
 		);
 
-		$this->encryption->shouldReceive( 'encrypt_file' )
+		$crypto_context = $this->upload_crypto_context( 1, 42, 32, 2, 0 );
+		$this->encryption->shouldReceive( 'encrypt_file_versioned' )
 			->once()
 			->andThrow( new \RuntimeException( 'Encryption failed' ) );
 
 		try {
-			$this->handler->handle_upload(
+			$this->handle_upload_with_context(
 				array(
 					'name'     => 'photo.jpg',
 					'type'     => 'image/jpeg',
@@ -807,7 +1060,10 @@ class FileHandlerTest extends TestCase {
 				),
 				1,
 				'dek',
-				'iv'
+				'iv',
+				array(),
+				0,
+				$crypto_context
 			);
 			$this->fail( 'Expected RuntimeException' );
 		} catch ( \RuntimeException $e ) {
@@ -878,6 +1134,7 @@ class FileHandlerTest extends TestCase {
 		$tag        = str_repeat( "\x04", 16 );
 		$blob       = $ciphertext . $iv . $tag;
 		file_put_contents( $sub_dir . '/read.enc', $blob );
+		$context = $this->file_decryption_context( $blob, 2, 41, 51, 12, 'read.pdf', 'application/pdf', 123 );
 
 		$read_paths = array();
 		$fs         = Mockery::mock( 'WP_Filesystem_Base' );
@@ -892,11 +1149,11 @@ class FileHandlerTest extends TestCase {
 		$fs->shouldReceive( 'rmdir' )->andReturn( true );
 		$GLOBALS['wp_filesystem'] = $fs;
 
-		$this->encryption->shouldReceive( 'decrypt_file' )
+		$this->encryption->shouldReceive( 'decrypt_file_versioned' )
 			->once()
 			->andReturn( 'plain text' );
 
-		$this->handler->get_decrypted_file( '2/hashfs/read.enc', 'k', 'd', 'i' );
+		$this->handler->get_decrypted_file( '2/hashfs/read.enc', 'k', 'd', 'i', $context );
 
 		$this->assertContains(
 			$sub_dir . '/read.enc',
@@ -966,7 +1223,7 @@ class FileHandlerTest extends TestCase {
 		$this->expectException( \RuntimeException::class );
 		$this->expectExceptionMessage( 'Failed to read encrypted file.' );
 
-		$this->handler->get_decrypted_file( '4/failread/fail.enc', 'k', 'd', 'i' );
+		$this->handler->get_decrypted_file( '4/failread/fail.enc', 'k', 'd', 'i', $this->file_decryption_context( 'data', 4, 41, 51, 12 ) );
 	}
 
 	// ──────────────────────────────────────────────────
@@ -979,7 +1236,7 @@ class FileHandlerTest extends TestCase {
 	 */
 	public function test_upload_error_message_is_escaped(): void {
 		try {
-			$this->handler->handle_upload(
+			$this->handle_upload_with_context(
 				array( 'name' => 'test.pdf', 'size' => 100, 'tmp_name' => '/tmp/x', 'error' => UPLOAD_ERR_INI_SIZE ),
 				1,
 				'dek',
@@ -1010,7 +1267,7 @@ class FileHandlerTest extends TestCase {
 			->andReturn( array( 'error' => '<script>alert("xss")</script>' ) );
 
 		try {
-			$this->handler->handle_upload(
+			$this->handle_upload_with_context(
 				array( 'name' => 'doc.pdf', 'size' => 13, 'tmp_name' => $tmp_file, 'error' => UPLOAD_ERR_OK ),
 				1,
 				'dek',

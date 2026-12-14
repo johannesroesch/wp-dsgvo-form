@@ -30,7 +30,7 @@ Fuer Formular-Einsendungen kommen primaer drei Rechtsgrundlagen in Betracht:
 |-----------------|---------|--------------------------|------------|
 | **Einwilligung** | Art. 6 Abs. 1 lit. a | Kontaktformulare, Newsletter-Anmeldung, Feedback-Formulare, allgemeine Anfragen | **Standard-Empfehlung fuer das Plugin** |
 | **Vertragsdurchfuehrung** | Art. 6 Abs. 1 lit. b | Bestellformulare, Auftragsanfragen, Bewerbungsformulare, Buchungsanfragen | Optional konfigurierbar |
-| **Berechtigtes Interesse** | Art. 6 Abs. 1 lit. f | IT-Sicherheit (kurzlebiges Rate-Limiting via Transients), CAPTCHA-Validierung | Nur fuer technische Hilfsprozesse |
+| **Berechtigtes Interesse** | Art. 6 Abs. 1 lit. f | CAPTCHA-Validierung (konkrete Ausgestaltung und Dienstleister pruefen) | Nur fuer technische Hilfsprozesse; keine pauschale Freigabe weiterer IP-Verarbeitung |
 
 ### 1.2 Detaillierte Bewertung
 
@@ -70,11 +70,22 @@ Bei Vertragsdurchfuehrung entfaellt die Einwilligungs-Checkbox, aber ein Hinweis
 **Wann:** Nur fuer technische Hilfsdaten, die nicht direkt vom Benutzer eingegeben werden.
 
 **[LEGAL-LEGINT-01]** Berechtigtes Interesse darf im Plugin NUR fuer folgende Zwecke herangezogen werden:
-- Kurzlebiges Rate-Limiting via WordPress Transients (IP wird nur temporaer im Arbeitsspeicher gehalten, NICHT in der DB gespeichert)
 - Zeitstempel der Einsendung (fuer Aufbewahrungsfristen)
 - CAPTCHA-Validierung (IP wird im HTTP-Request an den CAPTCHA-Dienst uebertragen, aber nicht vom Plugin gespeichert)
 
 **[LEGAL-LEGINT-02]** Berechtigtes Interesse darf NICHT als Standard-Rechtsgrundlage fuer die eigentlichen Formulardaten dienen. Diese brauchen entweder Einwilligung oder Vertragsgrundlage.
+
+#### Consent-only Rate-Limit: genehmigte technische Eligibility-Regel
+
+Die Architekturentscheidung gibt vor, dass IP-abgeleitetes Rate-Limiting ausschliesslich im Einwilligungsfluss ausgefuehrt werden darf. Dies ist eine **technische Eligibility-Regel**, keine neue eigenstaendige Rechtsgrundlage nach Art. 6 Abs. 1 lit. f und keine allgemeine Rechtsfreigabe fuer IP-Verarbeitung:
+
+- Voraussetzung sind ein gueltiger WordPress-Nonce sowie eine gueltige, ausdrueckliche Einwilligung fuer ein Formular mit `legal_basis=consent`. In einem kurzen Formular-Preflight muessen Formular und Einwilligung nach erneuter Datenbank-Lesung unter Zeilensperre geprueft werden, bevor die IP aufgeloest oder ein HMAC berechnet wird. Vor dem Speichern wird das Formular erneut gesperrt und mit dem Preflight-Snapshot abgeglichen; bei Aenderung wird abgebrochen.
+- Pro Formular und IP wird ein zweckgetrennter HMAC-SHA-256-Identifier abgeleitet. Der WordPress-Transient enthaelt diesen pseudonymen Identifier im Schluessel und einen ganzzahligen Zaehler als Wert; die rohe IP ist weder Transient-Schluessel noch -Wert. Der HMAC ist nicht anonym.
+- Bei erfolgreicher Zaehlerpflege weist die Regel weitere Einsendungen ab einem Zaehlerstand von fuenf ab. Der Zaehler wird erst nach erfolgreichem DB-Commit aktualisiert; schlaegt das Schreiben des Transients fehl, bleibt die Einsendung gespeichert und der Fehler wird protokolliert. Die Rate-Begrenzung ist daher kein garantiertes Kontingent bei Ausfall des Transient-Backends und keine Berechtigungs-/Rollenpruefung. Jede erfolgreiche Zaehleraktualisierung setzt eine logische TTL von 300 Sekunden. Die WordPress-Transient-API kann einen persistenten Object Cache oder Datenbank-Speicher verwenden; abgelaufene Eintraege koennen physisch spaeter entfernt werden. Daher darf weder ausschliessliche RAM-Verarbeitung noch sofortige physische Loeschung behauptet werden.
+- Bei `legal_basis=contract` wird die IP fuer diesen Rate-Limit-Zweck nicht aufgeloest; es erfolgen keine HMAC-Berechnung und keine Rate-Transient-Lese- oder Schreibzugriffe. Nonce-Pruefung, CAPTCHA (sofern aktiviert), Honeypot, serverseitige Validierung und normale Speicherung bleiben bestehen. Ein unbekannter IP-Wert fuehrt nur im consent-berechtigten Rate-Limit-Pfad zu HTTP 503, bevor ein Rate-Counter gelesen oder geschrieben wird.
+- Diese technische Gate-Entscheidung fuehrt keine neue Interessenabwaegung ein und belegt nicht, dass die Formular-Einwilligung automatisch jeden separaten Anti-Missbrauchszweck abdeckt. Verantwortliche muessen Rechtsgrundlage, Zweckbindung und Transparenz fuer ihre konkrete Installation pruefen. Das bestehende Staff-`view`-Audit bleibt ein separater, unveraenderter Verarbeitungspfad.
+
+**Umsetzungsstatus (2026-12-14):** Laut Abschlussbericht wurde der vollstaendige Root-PHPUnit-Lauf mit `1254/4056`, Exit-Code 0 und null Errors, Failures, Warnings, Risky Tests und Skips abgeschlossen; Source-/Test-Hashes seien vor und nach dem Lauf stabil gewesen. Peer-Reviews seien abgeschlossen und Security habe das Core-5-Code-Veto formell aufgehoben. Diese rechtliche Best-Practice-Dokumentation bleibt ein Entwurf und ist keine formale Rechtsberatung, Rechtszertifizierung, Release-/Veroeffentlichungsfreigabe oder PR-CI-Bestaetigung.
 
 ### 1.3 Empfehlung fuer das Plugin-Design
 
@@ -286,6 +297,18 @@ Missbrauch (Art. 6 Abs. 1 lit. f DSGVO). Der CAPTCHA-Dienst speichert
 Ihre IP-Adresse nicht dauerhaft. [Ggf.: Naehere Informationen finden Sie 
 in der Datenschutzerklaerung des CAPTCHA-Anbieters unter {captcha_privacy_url}.]
 
+Pseudonyme Rate-Begrenzung:
+Nur bei Formularen mit Rechtsgrundlage Einwilligung und nach erneuter serverseitiger
+Pruefung von Nonce und Einwilligung wird fuer die Missbrauchsbegrenzung eine
+formularbezogene pseudonyme Kennung aus der IP-Adresse abgeleitet. Gespeichert
+werden ein HMAC-Identifier als WordPress-Transient-Schluessel und ein Zaehler,
+nicht die rohe IP-Adresse. Die logische Ablaufzeit betraegt 300 Sekunden ab der
+letzten erfolgreichen Zaehleraktualisierung; die physische Bereinigung kann je nach
+WordPress-Transient-Backend spaeter erfolgen. Bei Vertragsformularen findet
+dieses IP-basierte Rate-Limiting nicht statt. Die konkrete Rechtsgrundlage und
+Transparenz dieser Verarbeitung muss der Verantwortliche fuer seine Installation
+pruefen und diesen Hinweis entsprechend anpassen.
+
 Ihre Rechte:
 Sie haben das Recht auf Auskunft (Art. 15 DSGVO), Berichtigung (Art. 16), 
 Loeschung (Art. 17), Einschraenkung der Verarbeitung (Art. 18), 
@@ -393,18 +416,19 @@ add_filter('wp_privacy_personal_data_exporters', function($exporters) {
 });
 ```
 
-**Funktionsweise:** WordPress stellt unter Werkzeuge > Personenbezogene Daten exportieren eine Suche nach E-Mail-Adresse bereit. Das Plugin durchsucht alle entschluesselten Einsendungen nach E-Mail-Feldern und exportiert die zugehoerigen Daten.
+**Funktionsweise:** WordPress stellt unter Werkzeuge > Personenbezogene Daten exportieren eine Suche nach E-Mail-Adresse bereit. Das Plugin verwendet den gespeicherten HMAC-Lookup-Index, um passende Einsendungen zuzuordnen, und entschluesselt die Treffer fuer den Export; es durchsucht nicht regulaer alle Einsendungen durch Vollentschluesselung.
 
-**Problem:** Da Daten verschluesselt sind, muss das Plugin ALLE Einsendungen entschluesseln und nach der E-Mail-Adresse suchen. Dies ist bei vielen Einsendungen performance-kritisch.
+**Datei-Anhaenge:** Der automatische WordPress-Exporter liefert bei Anhaengen nur Metadaten (Dateiname, MIME-Typ, Groesse), nicht den Inhalt der Originaldateien. Wo die Originaldatei personenbezogene Daten enthaelt, muss der Verantwortliche eine separate Kopie ergaenzen: Identitaet und Vertretungsbefugnis unabhaengig vom E-Mail-Lookup pruefen; Pending-/Einschraenkungsstatus der Einsendung und des Elternformulars pruefen; nur bei keinem Hold Originaldateien ueber einen separat vorhandenen, autorisierten und auditierten sicheren Verwahrungs-/Downloadweg beziehen; die Kopie ueber einen freigegebenen sicheren Kanal an die verifizierte Person uebermitteln und die Ergaenzung im eigenen Fallprozess dokumentieren. Restricted- oder Pending-Daten duerfen dazu nicht entsperrt, ueber einen Loesch-Retry umgangen oder direkt aus Datenbank/Dateisystem beschafft werden. Im geprueften Worktree wurde kein registrierter Plugin-Datei-Download-Endpunkt festgestellt. Wenn kein genehmigter externer Weg vorhanden ist, kann der Plugin-Exporter die Originaldatei nicht bereitstellen; der Verantwortliche muss den Fall gesondert klaeren. Details der manuellen Routine stehen in `DATA_PROTECTION.md` Abschnitt 7.1. Dies ist keine automatische Funktion oder Release-Zusage.
 
-**Loesung:** 
-**[LEGAL-RIGHTS-02]** Zu jeder Einsendung einen `lookup_hash` speichern: HMAC-SHA256 der normalisierten E-Mail-Adresse (lowercase, trimmed), berechnet mit einem vom Encryption-Key abgeleiteten HMAC-Key. Dieses Feld ist NICHT verschluesselt und dient ausschliesslich der Zuordnung fuer Betroffenenrechte. Ein einfacher SHA-256-Hash waere per Dictionary-Attack reversibel und darf NICHT verwendet werden.
+**Grenze:** Einsendungen ohne gueltigen E-Mail-Wert bzw. ohne gespeicherten Lookup-Hash werden durch eine E-Mail-Suche nicht gefunden. Die betroffene Person und der Verantwortliche muessen bei Bedarf weitere Identifikationsangaben fuer einen autorisierten, auditierten manuellen Folgeprozess nutzen; Zugriffsbeschraenkungen und Loesch-Pending-Marker duerfen nicht umgangen werden.
+
+**[LEGAL-RIGHTS-02]** Wenn eine Einsendung einen gueltigen E-Mail-Wert enthaelt, den `lookup_hash` speichern: HMAC-SHA256 der normalisierten E-Mail-Adresse (lowercase, trimmed), berechnet mit einem vom Encryption-Key abgeleiteten HMAC-Key. Das Feld ist NICHT verschluesselt und dient ausschliesslich der Zuordnung fuer Betroffenenrechte. Ein einfacher SHA-256-Hash waere per Dictionary-Attack reversibel und darf NICHT verwendet werden. Bei Einsendungen ohne gueltige E-Mail wird kein Lookup-Hash erzeugt; das ist als Suchgrenze offenzulegen und organisatorisch zu behandeln.
 
 #### b) Recht auf Loeschung (Art. 17 DSGVO)
 
 **[LEGAL-RIGHTS-03]** Das Plugin MUSS folgende Loeschmechanismen bereitstellen:
 
-1. **Einzelloeschung:** Admin/Empfaenger kann einzelne Einsendungen unwiderruflich loeschen (kein Soft-Delete, echtes DELETE + Dateien vom Filesystem loeschen)
+1. **Einzelloeschung:** Nur ein Benutzer mit ausdruecklicher Loeschberechtigung kann einzelne Einsendungen unwiderruflich loeschen (kein Soft-Delete, echtes DELETE + Dateien vom Filesystem loeschen); die Standard-Reader-Rolle hat diese Berechtigung nicht.
 2. **Bulk-Loeschung:** Alle Einsendungen eines bestimmten Betroffenen loeschen (ueber E-Mail-Suche)
 3. **Auto-Loeschung:** Konfigurierbare Aufbewahrungsfrist pro Formular (Cron-Job)
 4. **WordPress Privacy Eraser:** Integration in WordPress' eingebautes Loeschwerkzeug
@@ -424,13 +448,15 @@ add_filter('wp_privacy_personal_data_erasers', function($erasers) {
 - Zugehoerige Dateien (physisch vom Filesystem)
 - Einwilligungsdaten (es sei denn, gesetzliche Aufbewahrungspflicht besteht)
 - Lookup-Hash
-- Audit-Log-Eintraege zu dieser Einsendung (nach 1 Jahr oder bei Loeschanfrage)
+
+Audit-Log-Eintraege werden nicht automatisch mit der Einsendung entfernt. Sie unterliegen einer getrennten, dokumentierten Aufbewahrungsregel; im aktuellen Konzept werden Log-Eintraege nach einem Jahr geloescht und Staff-IP-Adressen nach 90 Tagen anonymisiert (siehe `DATA_PROTECTION.md` Abschnitt 3.2). Daraus folgt keine pauschale rechtliche Aufbewahrungserlaubnis: Der Verantwortliche muss Rechtsgrundlage, Erforderlichkeit und Fristen fuer seine Installation pruefen.
 
 #### c) Recht auf Datenuebertragbarkeit (Art. 20 DSGVO)
 
 **[LEGAL-RIGHTS-05]** Das Plugin MUSS einen Export in maschinenlesbarem Format anbieten:
 - Format: JSON (strukturiert) und/oder CSV
-- Inhalt: Alle Einsendungsdaten eines Betroffenen, entschluesselt
+- Inhalt: Entschluesselte Formularwerte und zugehoerige Export-Metadaten der durch den E-Mail-Lookup gefundenen Einsendungen; nicht indexierte Einsendungen koennen zusaetzliche Identifikationsschritte erfordern.
+- Datei-Anhaenge: Der automatische Export enthaelt nur Anhang-Metadaten. Soweit Originaldateien personenbezogene Daten enthalten, ist die separate manuelle Ergaenzung gemaess Abschnitt 5.2a erforderlich; Restricted-/Pending-Holds bleiben bestehen.
 - Zugang: Ueber WordPress Privacy Tools oder Admin-Export-Funktion
 
 #### d) Recht auf Einschraenkung der Verarbeitung (Art. 18 DSGVO)
@@ -583,6 +609,10 @@ Basierend auf den rechtlichen Anforderungen werden folgende Schema-Ergaenzungen 
 |--------|-----|-------------|
 | `role_justification` | `TEXT` | Zweckdokumentation bei Supervisor-Zuweisung |
 
+### 7.3 Manuelle Crypto-Header-Migration bestehender V0-Daten
+
+Eine bestehende V0-Datenbasis darf nur nach ausdruecklicher manueller WP-CLI-Ausfuehrung und unabhaengiger Pruefung einer Baseline mit Header-MACs versehen werden. Vorher muss ein konsistentes Backup/Manifest **sowohl die Datenbank als auch die verschluesselte Dateiablage** umfassen; der KEK ist separat sicher aufzubewahren. Der Fingerprint soll dieses verifizierte Artefakt/Manifest referenzieren. Das Plugin prueft nur das Format und bindet den Wert an einen KEK-authentifizierten Guard; es verifiziert weder das Backup noch die historische Integritaet vor der Baseline. Die Migration laeuft nicht automatisch, aendert keine Payload-Chiffretexte und bricht bei ungueltigen vorhandenen MACs ab, statt sie neu zu signieren. Die technische Beschreibung ist keine formale Rechtsberatung, Release-Zusage oder Integritaetsgarantie fuer die Vergangenheit.
+
 ---
 
 ## 8. Checkliste fuer Plugin-Betreiber
@@ -615,3 +645,5 @@ Das Plugin SOLLTE nach Installation eine Checkliste anzeigen, die der Betreiber 
 | 1.6 | 2026-04-17 | Mehrsprachigkeit (i18n): Neuer Abschnitt 2.6 mit LEGAL-I18N-01 bis 06. Einwilligungstexte pro Sprache pflichtmaessig, separate Versionierung, Hard-Block bei fehlender Uebersetzung. Schema-Ergaenzung: consent_locale in Submissions, JSON-Format fuer consent_text/consent_version in Forms |
 | 1.7 | 2026-04-17 | DPO-Abstimmung i18n: LEGAL-I18N-07 (sprachspezifischer DSE-Link), LEGAL-I18N-08 (Widerruf sprachunabhaengig). Klarstellung: Gemeinsame Version-ID ueber Sprachen nicht zulaessig. Konsistenz mit CONSENT-I18N-01 bis 05 (DATA_PROTECTION.md v1.4) bestaetigt |
 | 1.8 | 2026-04-17 | Korrektur: Feldname bleibt `is_restricted` (nicht `is_locked`). Umbenennung aus v1.8-Entwurf rueckgaengig gemacht — `is_restricted` ist der verbindliche Name (Art. 18 DSGVO, SEC-DSGVO-13) |
+| 1.9 | 2026-12-14 | Rate-Limit-Rechtsgrundlagenbeschreibung auf genehmigte Consent-only Eligibility-Regel aktualisiert; HMAC-Transient, 300-Sekunden-TTL, Vertraege-Ausschluss und nicht-zertifizierten Umsetzungsstatus praezisiert. |
+| 1.10 | 2026-12-14 | Gemeldeten PHPUnit-/Peer-/Security-Codeabschluss ohne Rechtszertifizierung dokumentiert; HMAC-Indexgrenze, automatische Anhang-Metadaten vs. manuelle Originaldatei-Kopie, Pending/Restricted-Holds, getrennte Audit-Aufbewahrung und DB-plus-Dateiablage-V0-Baseline praezisiert. |

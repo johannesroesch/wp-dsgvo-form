@@ -128,21 +128,6 @@ class SubmitEndpoint {
 		// ----- Load form configuration ----- //
 		$form = Form::find( $form_id );
 
-		if ( null === $form || ! $form->is_active ) {
-			return new \WP_Error(
-				'form_not_found',
-				__( 'Das Formular wurde nicht gefunden oder ist inaktiv.', 'wp-dsgvo-form' ),
-				array( 'status' => 404 )
-			);
-		}
-
-		// ----- 0.5. RATE-LIMIT (SEC-SOLL-03: IP-based throttling) ----- //
-		$rate_error = $this->check_rate_limit( $form_id );
-
-		if ( is_wp_error( $rate_error ) ) {
-			return $rate_error;
-		}
-
 		// ----- 1. NONCE (CSRF protection, SEC-CSRF-01/02) ----- //
 		$nonce = (string) ( $params['_wpnonce'] ?? '' );
 
@@ -154,15 +139,26 @@ class SubmitEndpoint {
 			);
 		}
 
-		// ----- 2. CONSENT (before any external request, SEC-DSGVO-04) ----- //
-		$consent_result = $this->verify_consent( $form, $params );
-
-		if ( is_wp_error( $consent_result ) ) {
-			return $consent_result;
+		if ( null === $form ) {
+			return new \WP_Error(
+				'form_not_found',
+				__( 'Das Formular wurde nicht gefunden oder ist inaktiv.', 'wp-dsgvo-form' ),
+				array( 'status' => 404 )
+			);
 		}
 
+		// Brief row lock/recheck after nonce; always release before remote CAPTCHA.
+		$preflight = $this->preflight_form_snapshot( $form, $params );
+
+		if ( is_wp_error( $preflight ) ) {
+			return $preflight;
+		}
+		$form               = $preflight['form'];
+		$form_snapshot      = $preflight['snapshot'];
+		$rate_limit_context = $preflight['rate_limit'];
+
 		// ----- 3. CAPTCHA (external verification, SEC-CAP-01) ----- //
-		if ( $this->captcha->is_enabled_for_form( $form_id ) ) {
+		if ( $form->captcha_enabled && 'off' !== get_option( 'dsgvo_form_captcha_mode', 'always' ) ) {
 			$captcha_token = (string) ( $params['captcha_token'] ?? '' );
 
 			if ( ! $this->captcha->verify( $captcha_token ) ) {
@@ -207,57 +203,11 @@ class SubmitEndpoint {
 
 		$sanitized_data = $validation['sanitized'];
 
-		// ----- 5b. FILE UPLOADS (SEC-FILE-01 to SEC-FILE-10) ----- //
-		$file_results = $this->process_file_uploads( $request, $form, $fields );
+		// ----- 6. RESERVE ID, ENCRYPT, UPLOAD AND SAVE ATOMICALLY ----- //
+		$submission = $this->create_submission( $request, $form, $fields, $sanitized_data, $params, $form_snapshot, $rate_limit_context );
 
-		if ( is_wp_error( $file_results ) ) {
-			return $file_results;
-		}
-
-		// ----- 6. ENCRYPTION (AES-256-GCM, SEC-ENC-05 to SEC-ENC-10) ----- //
-		try {
-			$encrypted = $this->encryption->encrypt_submission(
-				$sanitized_data,
-				$form->encrypted_dek,
-				$form->dek_iv
-			);
-		} catch ( \RuntimeException $e ) {
-			return new \WP_Error(
-				'encryption_failed',
-				__( 'Ein interner Fehler ist aufgetreten. Bitte versuchen Sie es spaeter erneut.', 'wp-dsgvo-form' ),
-				array( 'status' => 500 )
-			);
-		}
-
-		// ----- 7. SAVE (SEC-SQL-01 via $wpdb->prepare in Model) ----- //
-		global $wpdb;
-
-		try {
-			$submission = $this->build_submission(
-				$form,
-				$encrypted,
-				$consent_result,
-				$sanitized_data
-			);
-
-			// Transaction: submission + file records are atomic (SEC-FILE-11).
-			$wpdb->query( 'START TRANSACTION' );
-
-			$submission->save();
-
-			// Save file records if any uploads were processed.
-			$this->save_file_records( $submission->id, $file_results );
-
-			$wpdb->query( 'COMMIT' );
-
-		} catch ( \RuntimeException $e ) {
-			$wpdb->query( 'ROLLBACK' );
-
-			return new \WP_Error(
-				'save_failed',
-				__( 'Ein interner Fehler ist aufgetreten. Bitte versuchen Sie es spaeter erneut.', 'wp-dsgvo-form' ),
-				array( 'status' => 500 )
-			);
+		if ( is_wp_error( $submission ) ) {
+			return $submission;
 		}
 
 		// ----- 8. EMAIL NOTIFICATION (SEC-MAIL-01 to SEC-MAIL-05) ----- //
@@ -277,6 +227,310 @@ class SubmitEndpoint {
 			),
 			201
 		);
+	}
+
+	/**
+	 * Takes a short locked form/consent snapshot before any IP or CAPTCHA work.
+	 *
+	 * The transaction is committed before handle_submission can perform the remote
+	 * CAPTCHA request. Submission creation later locks and compares this snapshot.
+	 *
+	 * @param Form                 $cached_form Initially loaded form.
+	 * @param array<string, mixed> $params      Submitted fields and consent values.
+	 * @return array{form: Form, snapshot: array<string, mixed>, rate_limit: array{key: string, count: int}|null}|\WP_Error
+	 */
+	private function preflight_form_snapshot( Form $cached_form, array $params ): array|\WP_Error {
+		global $wpdb;
+		$transaction_started = false;
+
+		try {
+			$this->assert_transactional_submission_tables();
+			if ( false === $wpdb->query( 'START TRANSACTION' ) ) {
+				throw new \RuntimeException( 'Could not start form preflight transaction.' );
+			}
+			$transaction_started = true;
+
+			$row = $this->lock_form_for_submission( $cached_form->id );
+			if ( is_wp_error( $row ) ) {
+				$wpdb->query( 'ROLLBACK' );
+				$transaction_started = false;
+				return $row;
+			}
+
+			if ( 1 !== (int) $row['is_active'] || 0 !== (int) $row['deletion_pending'] ) {
+				$wpdb->query( 'ROLLBACK' );
+				$transaction_started = false;
+				return new \WP_Error(
+					'form_not_found',
+					__( 'Das Formular wurde nicht gefunden oder ist inaktiv.', 'wp-dsgvo-form' ),
+					array( 'status' => 404 )
+				);
+			}
+
+			$form = clone $cached_form;
+			$this->populate_locked_form( $form, $row );
+			$consent = $this->verify_consent( $form, $params );
+			if ( is_wp_error( $consent ) ) {
+				$wpdb->query( 'ROLLBACK' );
+				$transaction_started = false;
+				return $consent;
+			}
+
+			// Contract-basis submissions never resolve an IP or touch rate state.
+			$rate_limit_context = null;
+			if ( 'consent' === $form->legal_basis ) {
+				$rate_limit_context = $this->check_rate_limit( $form->id );
+				if ( is_wp_error( $rate_limit_context ) ) {
+					$wpdb->query( 'ROLLBACK' );
+					$transaction_started = false;
+					return $rate_limit_context;
+				}
+			}
+
+			if ( false === $wpdb->query( 'COMMIT' ) ) {
+				throw new \RuntimeException( 'Could not commit form preflight transaction.' );
+			}
+			$transaction_started = false;
+
+			return array(
+				'form'       => $form,
+				'rate_limit' => $rate_limit_context,
+				'snapshot'   => array(
+					'form'    => $this->form_snapshot( $form ),
+					'consent' => $this->consent_snapshot( $consent ),
+				),
+			);
+		} catch ( \Throwable ) {
+			if ( $transaction_started ) {
+				$wpdb->query( 'ROLLBACK' );
+			}
+
+			return new \WP_Error(
+				'form_preflight_failed',
+				__( 'Das Formular ist derzeit nicht verfuegbar. Bitte versuchen Sie es spaeter erneut.', 'wp-dsgvo-form' ),
+				array( 'status' => 503 )
+			);
+		}
+	}
+
+	/**
+	 * Copies current locked-row values needed for validation and crypto into a clone.
+	 *
+	 * @param Form                   $form Form object to refresh.
+	 * @param array<string, mixed>   $row  Locked database row.
+	 */
+	private function populate_locked_form( Form $form, array $row ): void {
+		$form->is_active        = 1 === (int) $row['is_active'];
+		$form->deletion_pending = 0 !== (int) $row['deletion_pending'];
+		$form->captcha_enabled  = 1 === (int) $row['captcha_enabled'];
+		$form->legal_basis      = (string) $row['legal_basis'];
+		$form->crypto_version   = (int) $row['crypto_version'];
+		$form->crypto_mac       = isset( $row['crypto_mac'] ) ? (string) $row['crypto_mac'] : null;
+		$form->encrypted_dek    = (string) $row['encrypted_dek'];
+		$form->dek_iv           = (string) $row['dek_iv'];
+		$form->retention_days   = (int) $row['retention_days'];
+		$form->title            = (string) $row['title'];
+		$form->success_message  = (string) $row['success_message'];
+	}
+
+	/**
+	 * Captures the security-relevant form snapshot for the later storage lock.
+	 *
+	 * @param Form $form Fresh form object from the row lock.
+	 * @return array<string, bool|int|string|null> Snapshot values.
+	 */
+	private function form_snapshot( Form $form ): array {
+		return array(
+			'id'               => $form->id,
+			'is_active'        => $form->is_active,
+			'deletion_pending' => $form->deletion_pending,
+			'captcha_enabled'  => $form->captcha_enabled,
+			'legal_basis'      => $form->legal_basis,
+			'crypto_version'   => $form->crypto_version,
+			'crypto_mac'       => $form->crypto_mac,
+			'encrypted_dek'    => $form->encrypted_dek,
+			'dek_iv'           => $form->dek_iv,
+			'retention_days'   => $form->retention_days,
+			'title'            => $form->title,
+			'success_message'  => $form->success_message,
+		);
+	}
+
+	/**
+	 * Compares the newly locked form row with the post-nonce snapshot.
+	 *
+	 * @param array<string, mixed> $row      Current form database row.
+	 * @param array<string, mixed> $snapshot Previously validated form snapshot.
+	 * @return bool True only when all captured security-relevant values match.
+	 */
+	private function matches_form_snapshot( array $row, array $snapshot ): bool {
+		$current = array(
+			'id'               => (int) $row['id'],
+			'is_active'        => 1 === (int) $row['is_active'],
+			'deletion_pending' => 0 !== (int) $row['deletion_pending'],
+			'captcha_enabled'  => 1 === (int) $row['captcha_enabled'],
+			'legal_basis'      => (string) $row['legal_basis'],
+			'crypto_version'   => (int) $row['crypto_version'],
+			'crypto_mac'       => isset( $row['crypto_mac'] ) ? (string) $row['crypto_mac'] : null,
+			'encrypted_dek'    => (string) $row['encrypted_dek'],
+			'dek_iv'           => (string) $row['dek_iv'],
+			'retention_days'   => (int) $row['retention_days'],
+			'title'            => (string) $row['title'],
+			'success_message'  => (string) $row['success_message'],
+		);
+
+		return $current === $snapshot;
+	}
+
+	/**
+	 * Captures the consent proof components which must remain unchanged to storage.
+	 *
+	 * @param array<string, mixed> $consent Verified consent result.
+	 * @return array<string, int|string|null> Consent snapshot.
+	 */
+	private function consent_snapshot( array $consent ): array {
+		return array(
+			'consent_version_id'   => isset( $consent['consent_version_id'] ) ? (int) $consent['consent_version_id'] : null,
+			'consent_text_version' => isset( $consent['consent_text_version'] ) ? (int) $consent['consent_text_version'] : null,
+			'consent_locale'       => isset( $consent['consent_locale'] ) ? (string) $consent['consent_locale'] : null,
+		);
+	}
+
+	/**
+	 * Reserves, encrypts and stores a submission and associated files atomically.
+	 *
+	 * @param \WP_REST_Request       $request        Incoming request.
+	 * @param Form                   $form           Form configuration.
+	 * @param Field[]                $fields         Form fields.
+	 * @param array<string, mixed>   $sanitized_data Validated and sanitized values.
+	 * @param array<string, mixed>   $params         Original submitted request parameters.
+	 * @param array<string, mixed>   $snapshot       Form and consent snapshot from the post-nonce preflight.
+	 * @param array{key: string, count: int}|null $rate_limit_context Preflight rate context for consent-basis forms only.
+	 * @return Submission|\WP_Error Persisted submission or storage error.
+	 */
+	private function create_submission(
+		\WP_REST_Request $request,
+		Form $form,
+		array $fields,
+		array $sanitized_data,
+		array $params,
+		array $snapshot,
+		?array $rate_limit_context
+	): Submission|\WP_Error {
+		global $wpdb;
+		$file_results        = array();
+		$transaction_started = false;
+		$rate_limit_key      = is_array( $rate_limit_context ) ? $rate_limit_context['key'] : null;
+		$rate_limit_count    = is_array( $rate_limit_context ) ? $rate_limit_context['count'] : null;
+
+		try {
+			$this->assert_transactional_submission_tables();
+			if ( false === $wpdb->query( 'START TRANSACTION' ) ) {
+				throw new \RuntimeException( 'Could not start submission transaction.' );
+			}
+			$transaction_started = true;
+
+			$locked_form = $this->lock_form_for_submission( $form->id );
+			if ( is_wp_error( $locked_form ) || ! $this->matches_form_snapshot( $locked_form, $snapshot['form'] ) ) {
+				$wpdb->query( 'ROLLBACK' );
+				$transaction_started = false;
+				return new \WP_Error(
+					'form_changed',
+					__( 'Das Formular wurde waehrend der Uebermittlung geaendert. Bitte laden Sie die Seite neu.', 'wp-dsgvo-form' ),
+					array( 'status' => 409 )
+				);
+			}
+
+			$form = clone $form;
+			$this->populate_locked_form( $form, $locked_form );
+			$consent_result = $this->verify_consent( $form, $params );
+			if ( is_wp_error( $consent_result ) || $this->consent_snapshot( $consent_result ) !== $snapshot['consent'] ) {
+				$wpdb->query( 'ROLLBACK' );
+				$transaction_started = false;
+				return new \WP_Error(
+					'form_changed',
+					__( 'Rechtsgrundlage oder Einwilligungsversion hat sich geaendert. Bitte laden Sie die Seite neu.', 'wp-dsgvo-form' ),
+					array( 'status' => 409 )
+				);
+			}
+
+			$submission_id = $this->reserve_submission_id( $form->id );
+
+			$submission                 = $this->build_submission(
+				$form,
+				array(
+					'encrypted_data' => '',
+					'iv'             => '',
+					'auth_tag'       => '',
+				),
+				$consent_result,
+				$sanitized_data
+			);
+			$submission->id             = $submission_id;
+			$submission->crypto_version = 1;
+
+			$encrypted = $this->encryption->encrypt_submission_versioned(
+				$sanitized_data,
+				$form->encrypted_dek,
+				$form->dek_iv,
+				$form->id,
+				$submission_id,
+				$form->crypto_version,
+				(string) $form->crypto_mac,
+				$submission->email_lookup_hash
+			);
+
+			$submission->encrypted_data = $encrypted['encrypted_data'];
+			$submission->iv             = $encrypted['iv'];
+			$submission->auth_tag       = $encrypted['auth_tag'];
+			$submission->crypto_mac     = $encrypted['crypto_mac'];
+
+			$file_results = $this->process_file_uploads( $request, $form, $fields, $submission_id );
+			if ( is_wp_error( $file_results ) ) {
+				$wpdb->query( 'ROLLBACK' );
+				$transaction_started = false;
+				return $file_results;
+			}
+
+			$submission_data = $this->submission_to_db_array( $submission );
+			$updated         = $wpdb->update(
+				Submission::get_table_name(),
+				$submission_data,
+				array( 'id' => $submission_id ),
+				$this->submission_to_db_formats( $submission_data ),
+				array( '%d' )
+			);
+			if ( false === $updated || 0 === $updated ) {
+				throw new \RuntimeException( 'Failed to finalize encrypted submission row.' );
+			}
+
+			$this->save_file_records( $submission_id, $file_results );
+			if ( false === $wpdb->query( 'COMMIT' ) ) {
+				throw new \RuntimeException( 'Could not commit submission transaction.' );
+			}
+			$transaction_started = false;
+		} catch ( \Throwable ) {
+			if ( $transaction_started ) {
+				$wpdb->query( 'ROLLBACK' );
+			}
+			$this->cleanup_uploaded_files( $file_results );
+
+			return new \WP_Error(
+				'save_failed',
+				__( 'Ein interner Fehler ist aufgetreten. Bitte versuchen Sie es spaeter erneut.', 'wp-dsgvo-form' ),
+				array( 'status' => 500 )
+			);
+		}
+
+		// Best-effort counter write only after committed storage; use the observed count without rereading.
+		if ( null !== $rate_limit_key && is_int( $rate_limit_count ) ) {
+			if ( ! $this->record_successful_submission( $rate_limit_key, $rate_limit_count ) ) {
+				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- A committed submission cannot be rolled back when the rate-counter backend fails.
+				error_log( 'wp-dsgvo-form: failed to persist a successful submission rate-limit counter.' );
+			}
+		}
+
+		return $submission;
 	}
 
 	/**
@@ -402,14 +656,199 @@ class SubmitEndpoint {
 	}
 
 	/**
+	 * Ensures form, submission, and file tables support the required transaction.
+	 *
+	 * @throws \RuntimeException If a table is missing or is not InnoDB.
+	 */
+	private function assert_transactional_submission_tables(): void {
+		global $wpdb;
+
+		$tables = array(
+			Form::get_table_name(),
+			Submission::get_table_name(),
+			Submission::get_files_table_name(),
+		);
+
+		foreach ( $tables as $table ) {
+			$status = $wpdb->get_row(
+				$wpdb->prepare( 'SHOW TABLE STATUS WHERE Name = %s', $table ),
+				ARRAY_A
+			);
+
+			if ( ! is_array( $status ) || 'INNODB' !== strtoupper( (string) ( $status['Engine'] ?? '' ) ) ) {
+				throw new \RuntimeException( 'Form and submission storage tables must use InnoDB.' );
+			}
+		}
+	}
+
+	/**
+	 * Locks and reads the current form row inside an InnoDB transaction.
+	 *
+	 * @param int $form_id Form primary key.
+	 * @return array<string, mixed>|\WP_Error Locked row values or missing-form error.
+	 */
+	private function lock_form_for_submission( int $form_id ): array|\WP_Error {
+		global $wpdb;
+		$table = Form::get_table_name();
+
+		$row = $wpdb->get_row(
+			$wpdb->prepare(
+				"SELECT id, is_active, deletion_pending, captcha_enabled, crypto_version, crypto_mac, encrypted_dek, dek_iv, retention_days, legal_basis, title, success_message FROM `{$table}` WHERE id = %d FOR UPDATE",
+				$form_id
+			),
+			ARRAY_A
+		);
+
+		if ( ! is_array( $row ) ) {
+			return new \WP_Error(
+				'form_not_found',
+				__( 'Das Formular wurde nicht gefunden oder ist inaktiv.', 'wp-dsgvo-form' ),
+				array( 'status' => 404 )
+			);
+		}
+
+		return $row;
+	}
+
+	/**
+	 * Reserves a submission ID inside the open transaction.
+	 *
+	 * The row contains only empty encrypted columns until encryption and file
+	 * storage complete. It must never be committed in this placeholder state.
+	 *
+	 * @param int $form_id Form primary key.
+	 * @return int Reserved submission primary key.
+	 * @throws \RuntimeException If the placeholder cannot be inserted.
+	 */
+	private function reserve_submission_id( int $form_id ): int {
+		global $wpdb;
+
+		$inserted = $wpdb->insert(
+			Submission::get_table_name(),
+			array(
+				'form_id'        => $form_id,
+				'encrypted_data' => '',
+				'iv'             => '',
+				'auth_tag'       => '',
+				'crypto_version' => 1,
+			),
+			array( '%d', '%s', '%s', '%s', '%d' )
+		);
+
+		if ( false === $inserted || (int) $wpdb->insert_id < 1 ) {
+			throw new \RuntimeException( 'Failed to reserve submission ID.' );
+		}
+
+		return (int) $wpdb->insert_id;
+	}
+
+	/**
+	 * Reserves a file-row ID inside the submission transaction before encryption.
+	 *
+	 * @param int $submission_id Reserved submission primary key.
+	 * @param int $field_id       File field primary key.
+	 * @return int Reserved file-row primary key.
+	 * @throws \RuntimeException If the placeholder row cannot be inserted.
+	 */
+	private function reserve_file_id( int $submission_id, int $field_id ): int {
+		global $wpdb;
+
+		$inserted = $wpdb->insert(
+			Submission::get_files_table_name(),
+			array(
+				'submission_id'  => $submission_id,
+				'field_id'       => $field_id,
+				'file_path'      => '',
+				'original_name'  => '',
+				'mime_type'      => '',
+				'file_size'      => 0,
+				'encrypted_key'  => '',
+				'crypto_version' => 1,
+			),
+			array( '%d', '%d', '%s', '%s', '%s', '%d', '%s', '%d' )
+		);
+
+		if ( false === $inserted || (int) $wpdb->insert_id < 1 ) {
+			throw new \RuntimeException( 'Failed to reserve file ID.' );
+		}
+
+		return (int) $wpdb->insert_id;
+	}
+
+	/**
+	 * Converts a completed submission into DB columns for the reserved row.
+	 *
+	 * @param Submission $submission Completed encrypted submission.
+	 * @return array<string, int|string> Persisted column values.
+	 */
+	private function submission_to_db_array( Submission $submission ): array {
+		$data = array(
+			'form_id'        => $submission->form_id,
+			'encrypted_data' => $submission->encrypted_data,
+			'iv'             => $submission->iv,
+			'auth_tag'       => $submission->auth_tag,
+			'is_read'        => (int) $submission->is_read,
+			'is_restricted'  => (int) $submission->is_restricted,
+			'crypto_version' => $submission->crypto_version,
+			'crypto_mac'     => (string) $submission->crypto_mac,
+		);
+
+		if ( null !== $submission->expires_at ) {
+			$data['expires_at'] = $submission->expires_at;
+		}
+
+		if ( null !== $submission->email_lookup_hash ) {
+			$data['email_lookup_hash'] = $submission->email_lookup_hash;
+		}
+
+		if ( null !== $submission->consent_text_version ) {
+			$data['consent_text_version'] = $submission->consent_text_version;
+			$data['consent_version_id']   = (int) $submission->consent_version_id;
+			$data['consent_timestamp']    = (string) $submission->consent_timestamp;
+			$data['consent_locale']       = (string) $submission->consent_locale;
+		}
+
+		return $data;
+	}
+
+	/**
+	 * Returns wpdb formats corresponding to submission_to_db_array().
+	 *
+	 * @param array<string, int|string> $data Column values.
+	 * @return string[] Database format specifiers.
+	 */
+	private function submission_to_db_formats( array $data ): array {
+		$formats = array();
+		foreach ( $data as $value ) {
+			$formats[] = is_int( $value ) ? '%d' : '%s';
+		}
+
+		return $formats;
+	}
+
+	/**
+	 * Removes any completed encrypted uploads whose DB transaction failed.
+	 *
+	 * @param array<int, array<string, mixed>> $file_results Successful file results.
+	 */
+	private function cleanup_uploaded_files( array $file_results ): void {
+		foreach ( $file_results as $file ) {
+			if ( isset( $file['file_path'] ) && is_string( $file['file_path'] ) && '' !== $file['file_path'] ) {
+				$this->file_handler->delete_file( $file['file_path'] );
+			}
+		}
+	}
+
+	/**
 	 * Processes file uploads for file-type fields.
 	 *
 	 * @param \WP_REST_Request $request The incoming request.
 	 * @param Form             $form    The form configuration.
 	 * @param Field[]          $fields  The field definitions.
+	 * @param int              $submission_id Reserved submission ID for AAD.
 	 * @return array<int, array<string, mixed>>|\WP_Error Array of file results or WP_Error.
 	 */
-	private function process_file_uploads( \WP_REST_Request $request, Form $form, array $fields ) {
+	private function process_file_uploads( \WP_REST_Request $request, Form $form, array $fields, int $submission_id ): array|\WP_Error {
 		$file_results = array();
 		$files        = $request->get_file_params();
 
@@ -420,6 +859,7 @@ class SubmitEndpoint {
 
 			if ( ! isset( $files[ $field->name ] ) || UPLOAD_ERR_NO_FILE === $files[ $field->name ]['error'] ) {
 				if ( $field->is_required ) {
+					$this->cleanup_uploaded_files( $file_results );
 					return new \WP_Error(
 						'file_required',
 						sprintf(
@@ -433,37 +873,79 @@ class SubmitEndpoint {
 				continue;
 			}
 
-			$file_config   = $field->get_file_config();
-			$allowed_mimes = $this->parse_allowed_mimes( $file_config );
-			$max_size      = (int) ( $file_config['max_size_mb'] ?? 0 ) * 1024 * 1024;
+			$result = $this->process_single_file_upload( $files[ $field->name ], $form, $field, $submission_id );
 
-			try {
-				$result = $this->file_handler->handle_upload(
-					$files[ $field->name ],
-					$form->id,
-					$form->encrypted_dek,
-					$form->dek_iv,
-					$allowed_mimes,
-					$max_size
-				);
-
-				$result['field_id'] = $field->id;
-				$file_results[]     = $result;
-
-			} catch ( \RuntimeException $e ) {
-				return new \WP_Error(
-					'file_upload_failed',
-					sprintf(
-						/* translators: %s: field label */
-						__( 'Fehler beim Hochladen der Datei fuer "%s".', 'wp-dsgvo-form' ),
-						$field->label
-					),
-					array( 'status' => 422 )
-				);
+			if ( is_wp_error( $result ) ) {
+				$this->cleanup_uploaded_files( $file_results );
+				return $result;
 			}
+
+			$file_results[] = $result;
 		}
 
 		return $file_results;
+	}
+
+	/**
+	 * Validates and stores one uploaded file with row-bound crypto context.
+	 *
+	 * @param array<string, mixed> $file          Uploaded file data.
+	 * @param Form                 $form          Form configuration.
+	 * @param Field                $field         File field definition.
+	 * @param int                  $submission_id Reserved submission ID.
+	 * @return array<string, mixed>|\WP_Error Stored file metadata or error.
+	 */
+	private function process_single_file_upload( array $file, Form $form, Field $field, int $submission_id ): array|\WP_Error {
+		$file_config   = $field->get_file_config();
+		$allowed_mimes = $this->parse_allowed_mimes( $file_config );
+		$max_size      = (int) ( $file_config['max_size_mb'] ?? 0 ) * 1024 * 1024;
+		$file_id       = $this->reserve_file_id( $submission_id, $field->id );
+
+		try {
+			$result = $this->file_handler->handle_upload(
+				$file,
+				$form->id,
+				$form->encrypted_dek,
+				$form->dek_iv,
+				$allowed_mimes,
+				$max_size,
+				array(
+					'form_id'             => $form->id,
+					'submission_id'       => $submission_id,
+					'file_id'             => $file_id,
+					'field_id'            => $field->id,
+					'form_crypto_version' => $form->crypto_version,
+					'form_crypto_mac'     => (string) $form->crypto_mac,
+				)
+			);
+		} catch ( \RuntimeException ) {
+			return new \WP_Error(
+				'file_upload_failed',
+				sprintf(
+					/* translators: %s: field label */
+					__( 'Fehler beim Hochladen der Datei fuer "%s".', 'wp-dsgvo-form' ),
+					$field->label
+				),
+				array( 'status' => 422 )
+			);
+		}
+
+		if ( 1 !== $result['crypto_version']
+			|| 1 !== preg_match( '/^[a-f0-9]{64}$/D', $result['crypto_mac'] )
+			|| 1 !== preg_match( '/^[a-f0-9]{64}$/D', $result['crypto_cipher_hash'] )
+		) {
+			$this->file_handler->delete_file( $result['file_path'] );
+			return new \WP_Error(
+				'file_crypto_version_invalid',
+				__( 'Die Datei konnte nicht sicher verschluesselt werden.', 'wp-dsgvo-form' ),
+				array( 'status' => 500 )
+			);
+		}
+
+		$result['field_id'] = $field->id;
+		$result['file_id']  = $file_id;
+
+		return $result;
 	}
 
 	/**
@@ -522,6 +1004,7 @@ class SubmitEndpoint {
 		$submission->encrypted_data = $encrypted['encrypted_data'];
 		$submission->iv             = $encrypted['iv'];
 		$submission->auth_tag       = $encrypted['auth_tag'];
+		$submission->crypto_version = 1;
 		$submission->is_read        = false;
 		$submission->is_restricted  = false;
 
@@ -536,12 +1019,14 @@ class SubmitEndpoint {
 			$submission->consent_locale       = $consent_result['consent_locale'];
 		}
 
-		// SEC-DSGVO-08: Calculate expiry date from retention_days.
-		if ( $form->retention_days > 0 ) {
-			$expiry = new \DateTime( 'now', new \DateTimeZone( 'UTC' ) );
-			$expiry->modify( '+' . $form->retention_days . ' days' );
-			$submission->expires_at = $expiry->format( 'Y-m-d H:i:s' );
+		// SEC-DSGVO-08: Fail closed on invalid retention and calculate expiry.
+		if ( $form->retention_days < 1 || $form->retention_days > 3650 ) {
+			throw new \RuntimeException( 'Form retention period is outside the permitted range.' );
 		}
+
+		$expiry = new \DateTime( 'now', new \DateTimeZone( 'UTC' ) );
+		$expiry->modify( '+' . $form->retention_days . ' days' );
+		$submission->expires_at = $expiry->format( 'Y-m-d H:i:s' );
 
 		// SEC-ENC-13/14: Lookup hash for DSGVO data subject requests (Art. 15, 17, 20).
 		$email_value = $this->find_email_in_data( $sanitized_data );
@@ -568,23 +1053,30 @@ class SubmitEndpoint {
 		$table = Submission::get_files_table_name();
 
 		foreach ( $file_results as $file ) {
-			$inserted = $wpdb->insert(
+			$updated = $wpdb->update(
 				$table,
 				array(
+					'file_path'          => $file['file_path'],
+					'original_name'      => $file['original_name'],
+					'mime_type'          => $file['mime_type'],
+					'file_size'          => $file['file_size'],
+					'encrypted_key'      => $file['encrypted_key'],
+					'crypto_version'     => $file['crypto_version'],
+					'crypto_mac'         => $file['crypto_mac'],
+					'crypto_cipher_hash' => $file['crypto_cipher_hash'],
+				),
+				array(
+					'id'            => $file['file_id'],
 					'submission_id' => $submission_id,
 					'field_id'      => $file['field_id'],
-					'file_path'     => $file['file_path'],
-					'original_name' => $file['original_name'],
-					'mime_type'     => $file['mime_type'],
-					'file_size'     => $file['file_size'],
-					'encrypted_key' => $file['encrypted_key'],
 				),
-				array( '%d', '%d', '%s', '%s', '%s', '%d', '%s' )
+				array( '%s', '%s', '%s', '%d', '%s', '%d', '%s', '%s' ),
+				array( '%d', '%d', '%d' )
 			);
 
-			if ( false === $inserted ) {
+			if ( false === $updated || 0 === $updated ) {
 				throw new \RuntimeException(
-					sprintf( 'Failed to save file record for submission %d: %s', $submission_id, esc_html( $wpdb->last_error ) ) // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped
+					sprintf( 'Failed to finalize file record for submission %d: %s', $submission_id, esc_html( $wpdb->last_error ) ) // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped
 				);
 			}
 		}
@@ -609,38 +1101,92 @@ class SubmitEndpoint {
 	}
 
 	/**
-	 * Checks IP-based rate limit for form submissions (SEC-SOLL-03).
+	 * Checks the consent-basis rate limit while the preflight form lock is held.
 	 *
-	 * Uses WordPress transients for storage. Key format: dsgvo_rate_{form_id}_{ip_hash}.
-	 * IP is hashed (SHA-256, truncated) to avoid storing raw IPs (DSGVO: IP = personal data).
+	 * Uses a purpose-separated HMAC key derived from the KEK, so raw IP addresses
+	 * are never retained in transient keys or values.
 	 *
 	 * @param int $form_id The form ID.
-	 * @return \WP_Error|null WP_Error if rate-limited, null if allowed.
+	 * @return array{key: string, count: int}|\WP_Error HMAC key and observed count or fail-closed error.
 	 */
-	private function check_rate_limit( int $form_id ): ?\WP_Error {
+	private function check_rate_limit( int $form_id ): array|\WP_Error {
 		$ip = $this->get_client_ip();
 
 		if ( '' === $ip ) {
-			return null; // Cannot determine IP — fail-open to avoid blocking legitimate users.
-		}
-
-		// SEC-SOLL-03: Hash the IP (DSGVO: no raw IP in transient key).
-		$ip_hash       = substr( hash( 'sha256', $ip . wp_salt( 'nonce' ) ), 0, 16 );
-		$transient_key = 'dsgvo_rate_' . $form_id . '_' . $ip_hash;
-
-		$current = (int) get_transient( $transient_key );
-
-		if ( $current >= self::RATE_LIMIT_MAX ) {
 			return new \WP_Error(
-				'rate_limited',
-				__( 'Zu viele Einsendungen. Bitte versuchen Sie es in einigen Minuten erneut.', 'wp-dsgvo-form' ),
-				array( 'status' => 429 )
+				'rate_limit_unavailable',
+				__( 'Das Formular ist derzeit nicht verfuegbar. Bitte versuchen Sie es spaeter erneut.', 'wp-dsgvo-form' ),
+				array( 'status' => 503 )
 			);
 		}
 
-		set_transient( $transient_key, $current + 1, self::RATE_LIMIT_WINDOW );
+		try {
+			$ip_hash = $this->encryption->get_key_manager()->calculate_rate_limit_hash( $form_id, $ip );
+		} catch ( \RuntimeException ) {
+			return new \WP_Error(
+				'rate_limit_unavailable',
+				__( 'Das Formular ist derzeit nicht verfuegbar. Bitte versuchen Sie es spaeter erneut.', 'wp-dsgvo-form' ),
+				array( 'status' => 503 )
+			);
+		}
 
-		return null;
+		$transient_key = 'dsgvo_rate_' . $ip_hash;
+
+		$stored_count = get_transient( $transient_key );
+		if ( false === $stored_count ) {
+			$current = 0;
+		} elseif ( is_int( $stored_count ) ) {
+			$current = $stored_count;
+		} elseif ( is_string( $stored_count ) && ctype_digit( $stored_count ) ) {
+			$current = (int) $stored_count;
+		} else {
+			return new \WP_Error(
+				'rate_limit_unavailable',
+				__( 'Das Formular ist derzeit nicht verfuegbar. Bitte versuchen Sie es spaeter erneut.', 'wp-dsgvo-form' ),
+				array( 'status' => 503 )
+			);
+		}
+
+		if ( $current < 0 ) {
+			return new \WP_Error(
+				'rate_limit_unavailable',
+				__( 'Das Formular ist derzeit nicht verfuegbar. Bitte versuchen Sie es spaeter erneut.', 'wp-dsgvo-form' ),
+				array( 'status' => 503 )
+			);
+		}
+
+		if ( $current >= self::RATE_LIMIT_MAX ) {
+			return $this->rate_limited_error();
+		}
+
+		return array(
+			'key'   => $transient_key,
+			'count' => $current,
+		);
+	}
+
+	/**
+	 * Records one successful submission against its previously checked key.
+	 *
+	 * @param string $transient_key HMAC-derived transient key.
+	 * @param int    $observed_count Count read after valid consent in the preflight lock.
+	 * @return bool True if the transient write succeeded.
+	 */
+	private function record_successful_submission( string $transient_key, int $observed_count ): bool {
+		return set_transient( $transient_key, $observed_count + 1, self::RATE_LIMIT_WINDOW );
+	}
+
+	/**
+	 * Creates the public rate-limit response.
+	 *
+	 * @return \WP_Error Rate-limited response.
+	 */
+	private function rate_limited_error(): \WP_Error {
+		return new \WP_Error(
+			'rate_limited',
+			__( 'Zu viele Einsendungen. Bitte versuchen Sie es in einigen Minuten erneut.', 'wp-dsgvo-form' ),
+			array( 'status' => 429 )
+		);
 	}
 
 	/**

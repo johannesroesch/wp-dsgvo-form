@@ -18,7 +18,9 @@ namespace WpDsgvoForm\Privacy;
 defined( 'ABSPATH' ) || exit;
 
 use WpDsgvoForm\Api\SubmissionDeleter;
+use WpDsgvoForm\Auth\AccessControl;
 use WpDsgvoForm\Audit\AuditLogger;
+use WpDsgvoForm\Audit\AuditException;
 use WpDsgvoForm\Encryption\EncryptionService;
 use WpDsgvoForm\Models\Form;
 use WpDsgvoForm\Models\Submission;
@@ -127,17 +129,54 @@ class PrivacyHandler {
 		$total  = Submission::count_by_email_lookup_hash( $lookup_hash );
 		$offset = ( $page - 1 ) * self::BATCH_SIZE;
 		$batch  = Submission::find_by_email_lookup_hash_paginated( $lookup_hash, self::BATCH_SIZE, $offset );
+		if ( empty( $batch ) ) {
+			return array(
+				'data' => array(),
+				'done' => true,
+			);
+		}
+
+		$forms = $this->preflight_export_batch( $batch );
+		if ( null === $forms ) {
+			return $this->privacy_export_error( __( 'Der Export wurde nicht ausgeführt, weil mindestens eine Einsendung gesperrt, in Löschung oder nicht sicher prüfbar ist.', 'wp-dsgvo-form' ) );
+		}
+
+		if ( ! $this->audit_export_batch( $batch, get_current_user_id() ) ) {
+			return $this->privacy_export_error( __( 'Der Export wurde abgebrochen, weil der Zugriff nicht vollständig protokolliert werden konnte.', 'wp-dsgvo-form' ) );
+		}
+		if ( ! $this->revalidate_export_batch( $batch ) ) {
+			return $this->privacy_export_error( __( 'Der Export wurde abgebrochen, weil sich der Zugriffsschutz während der Prüfung geändert hat. Es wurden keine Formulardaten exportiert.', 'wp-dsgvo-form' ) );
+		}
+
+		$decrypted_batch = array();
+		try {
+			foreach ( $batch as $submission ) {
+				$form = $forms[ $submission->id ];
+				$decrypted_batch[ $submission->id ] = $this->encryption->decrypt_submission_versioned(
+					$submission->encrypted_data,
+					$submission->iv,
+					$submission->auth_tag,
+					$form->encrypted_dek,
+					$form->dek_iv,
+					$form->id,
+					$submission->id,
+					$form->crypto_version,
+					$submission->crypto_version,
+					(string) $form->crypto_mac,
+					(string) $submission->crypto_mac,
+					$submission->email_lookup_hash
+				);
+			}
+		} catch ( \Throwable $error ) {
+			return $this->privacy_export_error( __( 'Der Export wurde abgebrochen, weil die verschlüsselten Daten nicht sicher entschlüsselt werden konnten. Es wurden keine Formulardaten exportiert; die gespeicherten Daten wurden nicht verändert. Bitte führen Sie die freigegebene sichere Migration aus oder wenden Sie sich an die Administration.', 'wp-dsgvo-form' ) );
+		}
 
 		$export_items = array();
 
 		foreach ( $batch as $submission ) {
-			$form = Form::find( $submission->form_id );
+			$form = $forms[ $submission->id ];
 
-			if ( null === $form ) {
-				continue;
-			}
-
-			$data = $this->decrypt_submission_safe( $submission, $form );
+			$data = $decrypted_batch[ $submission->id ];
 
 			$export_data = array();
 
@@ -218,6 +257,76 @@ class PrivacyHandler {
 	}
 
 	/**
+	 * Preflights every export row before audit/decryption and loads form metadata.
+	 *
+	 * @param Submission[] $batch Submission rows.
+	 * @return array<int, Form>|null Forms indexed by submission ID, or null on failure.
+	 */
+	private function preflight_export_batch( array $batch ): ?array {
+		$access_control = new AccessControl();
+		$forms          = array();
+
+		foreach ( $batch as $submission ) {
+			$state = $access_control->get_submission_access_state( $submission->id );
+			if ( null === $state || $state['deletion_pending'] || $state['is_restricted'] || $submission->is_restricted ) {
+				return null;
+			}
+
+			$form = Form::find( $state['form_id'] );
+			if ( null === $form ) {
+				return null;
+			}
+			$forms[ $submission->id ] = $form;
+		}
+
+		return $forms;
+	}
+
+	/**
+	 * Writes audit events for every export row before any data is delivered.
+	 *
+	 * @param Submission[] $batch   Submission rows.
+	 * @param int          $user_id Current user ID.
+	 * @return bool Whether every audit event was recorded.
+	 */
+	private function audit_export_batch( array $batch, int $user_id ): bool {
+		try {
+			foreach ( $batch as $submission ) {
+				$this->audit_logger->require_log( $user_id, 'privacy_export', $submission->id, $submission->form_id );
+			}
+		} catch ( AuditException $error ) {
+			return false;
+		}
+
+		return true;
+	}
+
+	/**
+	 * Rechecks all row and parent-form states after audit and before decryption.
+	 *
+	 * @param Submission[] $batch Submission rows.
+	 * @return bool Whether every row remains unrestricted and available.
+	 */
+	private function revalidate_export_batch( array $batch ): bool {
+		$access_control = new AccessControl();
+
+		foreach ( $batch as $submission ) {
+			$state = $access_control->get_submission_access_state( $submission->id );
+			if (
+				null === $state
+				|| $state['deletion_pending']
+				|| $state['is_restricted']
+				|| $state['form_id'] !== $submission->form_id
+				|| $submission->is_restricted
+			) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
 	 * Erases personal data for a given email address (Art. 17 DSGVO).
 	 *
 	 * Looks up submissions via HMAC-SHA256 email_lookup_hash, then deletes
@@ -248,10 +357,30 @@ class PrivacyHandler {
 		$items_removed  = 0;
 		$items_retained = false;
 		$messages       = array();
+		$erase_requests = array();
+		$deletable      = array();
+		$access_control = new AccessControl();
+		$current_user   = get_current_user_id();
 
 		foreach ( $batch as $submission ) {
 			// Art. 18 DSGVO: Do not delete restricted submissions (SEC-DSGVO-13).
-			if ( $submission->is_restricted ) {
+			$state = $access_control->get_submission_access_state( $submission->id );
+			if ( null === $state ) {
+				$items_retained   = true;
+				$messages[]       = __( 'Eine Einsendung konnte nicht sicher geprüft werden und wurde nicht gelöscht.', 'wp-dsgvo-form' );
+				$erase_requests[] = array(
+					'id'      => $submission->id,
+					'form_id' => null,
+				);
+				continue;
+			}
+
+			$erase_requests[] = array(
+				'id'      => $submission->id,
+				'form_id' => $state['form_id'],
+			);
+
+			if ( $submission->is_restricted || $state['is_restricted'] ) {
 				$items_retained = true;
 				$messages[]     = sprintf(
 					/* translators: %d: submission ID */
@@ -261,26 +390,41 @@ class PrivacyHandler {
 				continue;
 			}
 
-			// DPO-SOLL-F01: Audit log BEFORE deletion — ensures trail survives crash/timeout.
-			$this->audit_logger->log(
-				get_current_user_id(),
-				'delete',
-				$submission->id,
-				$submission->form_id,
-				'Privacy erasure request initiated (Art. 17 DSGVO)'
+			$deletable[] = array(
+				'id'      => $submission->id,
+				'form_id' => $state['form_id'],
 			);
+		}
 
-			$deleted = $this->deleter->delete( $submission->id );
+		// Record this erasure request for the complete batch, including held rows.
+		// The coordinator separately records each actual deletion intent.
+		try {
+			foreach ( $erase_requests as $entry ) {
+				$this->audit_logger->require_log(
+					$current_user,
+					'privacy_erase',
+					$entry['id'],
+					$entry['form_id']
+				);
+			}
+		} catch ( AuditException $error ) {
+			return array(
+				'items_removed'  => 0,
+				'items_retained' => true,
+				'messages'       => array( __( 'Die Löschung wurde abgebrochen, weil sie nicht vollständig protokolliert werden konnte.', 'wp-dsgvo-form' ) ),
+				'done'           => true,
+			);
+		}
+
+		foreach ( $deletable as $entry ) {
+			// Central deletion coordinator owns pending marking and physical/database cleanup.
+			$deleted = $this->deleter->delete( $entry['id'] );
 
 			if ( $deleted ) {
 				++$items_removed;
 			} else {
 				$items_retained = true;
-				$messages[]     = sprintf(
-					/* translators: %d: submission ID */
-					__( 'Einsendung #%d konnte nicht geloescht werden.', 'wp-dsgvo-form' ),
-					$submission->id
-				);
+				$messages[]     = __( 'Eine Einsendung konnte nicht gelöscht werden.', 'wp-dsgvo-form' );
 			}
 		}
 
@@ -295,23 +439,28 @@ class PrivacyHandler {
 	}
 
 	/**
-	 * Decrypts a submission, returning a placeholder on failure.
+	 * Returns an explicit, non-empty WordPress privacy export error item.
 	 *
-	 * Art. 15 DSGVO: A partial export is better than a failed export.
-	 * If decryption fails (e.g. KEK rotation, corrupted data), we return
-	 * a single placeholder entry instead of throwing an exception.
-	 *
-	 * @param Submission $submission The submission to decrypt.
-	 * @param Form       $form      The parent form (provides DEK).
-	 * @return array<string, mixed> Decrypted field values or placeholder.
+	 * @param string $message Safe user-facing explanation without personal data.
+	 * @return array{data: array<int, mixed>, done: bool}
 	 */
-	private function decrypt_submission_safe( Submission $submission, Form $form ): array {
-		try {
-			return $submission->decrypt_data( $this->encryption, $form );
-		} catch ( \RuntimeException $e ) {
-			return array(
-				__( 'Hinweis', 'wp-dsgvo-form' ) => __( 'Die Daten dieser Einsendung konnten nicht entschluesselt werden. Bitte wenden Sie sich an den Website-Administrator.', 'wp-dsgvo-form' ),
-			);
-		}
+	private function privacy_export_error( string $message ): array {
+		return array(
+			'data' => array(
+				array(
+					'group_id'          => 'wp-dsgvo-form-export-status',
+					'group_label'       => self::PLUGIN_NAME,
+					'group_description' => __( 'Status des Datenexports.', 'wp-dsgvo-form' ),
+					'item_id'           => 'wp-dsgvo-form-export-error',
+					'data'              => array(
+						array(
+							'name'  => __( 'Exportstatus', 'wp-dsgvo-form' ),
+							'value' => $message,
+						),
+					),
+				),
+			),
+			'done' => true,
+		);
 	}
 }

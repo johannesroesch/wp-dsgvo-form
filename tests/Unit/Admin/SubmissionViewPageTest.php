@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace WpDsgvoForm\Tests\Unit\Admin;
 
 use WpDsgvoForm\Admin\SubmissionViewPage;
+use WpDsgvoForm\Audit\AuditException;
 use WpDsgvoForm\Audit\AuditLogger;
 use WpDsgvoForm\Encryption\EncryptionService;
 use WpDsgvoForm\Tests\TestCase;
@@ -56,7 +57,10 @@ class SubmissionViewPageTest extends TestCase {
 
 		$this->encryption   = \Mockery::mock( EncryptionService::class );
 		$this->audit_logger = \Mockery::mock( AuditLogger::class );
-		$this->audit_logger->shouldReceive( 'log' )->byDefault()->andReturn( true );
+		$this->audit_logger->shouldReceive( 'require_log' )->byDefault()->andReturnNull();
+		Functions\when( 'get_current_user_id' )->justReturn( 7 );
+		Functions\when( 'user_can' )->justReturn( true );
+		Functions\when( 'current_user_can' )->justReturn( true );
 	}
 
 	/**
@@ -139,6 +143,10 @@ class SubmissionViewPageTest extends TestCase {
 				'email_lookup_hash'    => null,
 				'consent_locale'       => null,
 				'is_restricted'        => '0',
+				'deletion_pending'     => '0',
+				'form_deletion_pending' => '0',
+				'crypto_version'       => '0',
+				'crypto_mac'           => null,
 				'processed_by'         => null,
 				'processed_at'         => null,
 			],
@@ -164,6 +172,9 @@ class SubmissionViewPageTest extends TestCase {
 				'recipient_email'      => null,
 				'encrypted_dek'        => null,
 				'dek_iv'               => null,
+				'deletion_pending'     => '0',
+				'crypto_version'       => '0',
+				'crypto_mac'           => null,
 				'created_at'           => '2026-01-01 00:00:00',
 				'updated_at'           => '2026-01-01 00:00:00',
 			],
@@ -176,6 +187,72 @@ class SubmissionViewPageTest extends TestCase {
 	 */
 	private function make_page(): SubmissionViewPage {
 		return new SubmissionViewPage( $this->encryption, $this->audit_logger );
+	}
+
+	/**
+	 * Stubs detail/access-state reads while keeping access status separate from payload data.
+	 *
+	 * @param array<string, mixed>      $submission Submission row.
+	 * @param array<string, mixed>|null $form       Form row, or null when absent.
+	 */
+	private function mock_detail_rows( array $submission, ?array $form ): void {
+		$this->wpdb->shouldReceive( 'prepare' )->andReturnUsing( static fn ( string $sql ): string => $sql );
+		$this->wpdb->shouldReceive( 'get_row' )->andReturnUsing(
+			static function ( string $sql ) use ( $submission, $form ) {
+				if ( str_contains( $sql, 'FOR UPDATE' ) ) {
+					return $submission;
+				}
+				if (
+					str_starts_with( ltrim( $sql ), 'SELECT form_id, is_restricted, deletion_pending' )
+					|| ( str_contains( $sql, 'deletion_pending' ) && str_contains( $sql, 'dsgvo_forms' ) )
+				) {
+					return array(
+						'form_id'                     => $submission['form_id'],
+						'is_restricted'               => $submission['is_restricted'] ?? '0',
+						'submission_deletion_pending' => $submission['deletion_pending'] ?? '0',
+						'form_deletion_pending'       => $form['deletion_pending'] ?? '0',
+					);
+				}
+
+				if ( str_contains( $sql, 'dsgvo_forms' ) ) {
+					return $form;
+				}
+
+				return $submission;
+			}
+		);
+	}
+
+	/**
+	 * Stubs export preflight queries with explicit status, payload, and optional form rows.
+	 *
+	 * @param array<string, mixed>      $state      Access-control state.
+	 * @param array<string, mixed>|null $submission Submission payload row.
+	 * @param array<string, mixed>|null $form       Form row.
+	 */
+	private function mock_export_rows( array $state, ?array $submission, ?array $form ): void {
+		$this->wpdb->shouldReceive( 'prepare' )->andReturnUsing( static fn ( string $sql ): string => $sql );
+		$this->wpdb->shouldReceive( 'get_row' )->andReturnUsing(
+			static function ( string $sql ) use ( $state, $submission, $form ) {
+				if (
+					str_starts_with( ltrim( $sql ), 'SELECT form_id, is_restricted, deletion_pending' )
+					|| ( str_contains( $sql, 'deletion_pending' ) && str_contains( $sql, 'dsgvo_forms' ) )
+				) {
+					return array(
+						'form_id'                     => $state['form_id'],
+						'is_restricted'               => $state['is_restricted'] ?? false,
+						'submission_deletion_pending' => $state['submission_deletion_pending'] ?? $state['deletion_pending'] ?? false,
+						'form_deletion_pending'       => $state['form_deletion_pending'] ?? $form['deletion_pending'] ?? false,
+					);
+				}
+
+				if ( str_contains( $sql, 'dsgvo_forms' ) ) {
+					return $form;
+				}
+
+				return $submission;
+			}
+		);
 	}
 
 	/**
@@ -214,25 +291,28 @@ class SubmissionViewPageTest extends TestCase {
 		Functions\when( 'get_userdata' )->justReturn( null );
 		Functions\when( 'get_date_from_gmt' )->justReturn( '11.12.2026 10:15' );
 		Functions\when( 'esc_js' )->returnArg();
+		Functions\when( 'wp_die' )->alias(
+			static function ( string $message ): never {
+				throw new \RuntimeException( 'wp_die: ' . $message );
+			}
+		);
 	}
 
 	/**
 	 * @test
 	 */
 	public function test_render_shows_irreversible_warning_and_object_bound_nonce(): void {
-		$this->stub_processing_page_render();
-		$_GET = array( 'submission_id' => '42' );
-		$_SERVER['REQUEST_METHOD'] = 'GET';
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
-		$this->wpdb->shouldReceive( 'get_row' )->andReturn(
-			$this->make_submission_row( array( 'consent_timestamp' => null ) ),
-			$this->make_submission_row( array( 'consent_timestamp' => null ) ),
-			$this->make_form_row()
-		);
-		$this->wpdb->shouldReceive( 'get_results' )->andReturn( array() );
+		$this->stub_page_functions();
+		Functions\when( 'current_user_can' )->justReturn( true );
+		Functions\when( 'wp_nonce_url' )->alias( static fn ( string $url ): string => $url . '&_wpnonce=test' );
+		Functions\when( 'wp_nonce_field' )->alias( static function ( string $action ): void { echo '<input type="hidden" value="' . esc_attr( $action ) . '">'; } );
+		Functions\when( 'esc_js' )->returnArg();
+		$submission = $this->hydrate_submission( $this->make_submission_row( array( 'consent_timestamp' => null ) ) );
+		$method     = new \ReflectionMethod( SubmissionViewPage::class, 'render_actions_box' );
+		$method->setAccessible( true );
 
 		ob_start();
-		$this->make_page()->render();
+		$method->invoke( $this->make_page(), $submission );
 		$output = ob_get_clean();
 
 		$this->assertStringContainsString( 'Diese Markierung ist dauerhaft und kann nicht rueckgaengig gemacht werden.', $output );
@@ -263,12 +343,16 @@ class SubmissionViewPageTest extends TestCase {
 				'consent_timestamp' => null,
 			)
 		);
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
-		$this->wpdb->shouldReceive( 'get_row' )->andReturn( $processed_row, $processed_row, $this->make_form_row() );
-		$this->wpdb->shouldReceive( 'get_results' )->andReturn( array() );
+		$submission = $this->hydrate_submission( $processed_row );
+		$form = new \WpDsgvoForm\Models\Form();
+		$form->id = 10;
+		$form->title = 'Test Form';
+		$form->legal_basis = 'consent';
+		$method = new \ReflectionMethod( SubmissionViewPage::class, 'render_metadata_box' );
+		$method->setAccessible( true );
 
 		ob_start();
-		$this->make_page()->render();
+		$method->invoke( $this->make_page(), $submission, $form );
 		$output = ob_get_clean();
 
 		$this->assertStringContainsString( 'Morgan &lt;script&gt;alert(2)&lt;/script&gt;', $output );
@@ -288,13 +372,7 @@ class SubmissionViewPageTest extends TestCase {
 		$_GET = array( 'submission_id' => '42' );
 		$_POST = array( 'dsgvo_mark_processed' => '1' );
 		$_SERVER['REQUEST_METHOD'] = 'POST';
-		$this->wpdb->shouldReceive( 'prepare' )->andReturnUsing( static fn ( string $sql ): string => $sql );
-		$this->wpdb->shouldReceive( 'get_row' )->andReturn(
-			$this->make_submission_row( array( 'consent_timestamp' => null ) ),
-			$this->make_submission_row( array( 'consent_timestamp' => null ) ),
-			$this->make_submission_row( array( 'processed_by' => '7', 'processed_at' => '2026-12-11 10:15:30', 'consent_timestamp' => null ) ),
-			$this->make_form_row()
-		);
+		$this->mock_detail_rows( $this->make_submission_row( array( 'consent_timestamp' => null ) ), $this->make_form_row() );
 		$this->wpdb->shouldReceive( 'get_var' )->twice()->andReturn( 'InnoDB', 'InnoDB' );
 		$this->wpdb->shouldReceive( 'query' )->once()->with( 'START TRANSACTION' )->andReturn( 1 );
 		$this->wpdb->shouldReceive( 'query' )->once()->with( Mockery::on( static fn ( string $sql ): bool => str_starts_with( $sql, 'UPDATE `wp_dsgvo_submissions`' ) ) )->andReturn( 1 );
@@ -317,9 +395,12 @@ class SubmissionViewPageTest extends TestCase {
 			}
 		);
 
-		ob_start();
-		$this->make_page()->render();
-		ob_end_clean();
+		try {
+			$this->make_page()->render();
+			$this->fail( 'Expected the safe decryption guard to abort the legacy fixture after processing.' );
+		} catch ( \RuntimeException $error ) {
+			$this->assertStringContainsString( 'nicht sicher entschlüsselt', $error->getMessage() );
+		}
 
 		$this->assertSame( 'dsgvo_submission_process_42', $nonce_action );
 		$this->assertSame( 'submission_processed', $notice[0] );
@@ -336,8 +417,7 @@ class SubmissionViewPageTest extends TestCase {
 		$_POST = array( 'dsgvo_mark_processed' => '1' );
 		$_SERVER['REQUEST_METHOD'] = 'POST';
 		$restricted_row = $this->make_submission_row( array( 'is_restricted' => '1', 'consent_timestamp' => null ) );
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
-		$this->wpdb->shouldReceive( 'get_row' )->andReturn( $restricted_row, $restricted_row, $restricted_row, $this->make_form_row() );
+		$this->mock_detail_rows( $restricted_row, $this->make_form_row() );
 		$this->wpdb->shouldReceive( 'get_var' )->twice()->andReturn( 'InnoDB', 'InnoDB' );
 		$this->wpdb->shouldReceive( 'query' )->once()->with( 'START TRANSACTION' )->andReturn( 1 );
 		$this->wpdb->shouldReceive( 'query' )->once()->with( 'ROLLBACK' )->andReturn( 1 );
@@ -350,14 +430,192 @@ class SubmissionViewPageTest extends TestCase {
 			}
 		);
 
-		ob_start();
-		$this->make_page()->render();
-		ob_end_clean();
+		try {
+			$this->make_page()->render();
+			$this->fail( 'Expected the safe decryption guard to abort the restricted legacy fixture.' );
+		} catch ( \RuntimeException $error ) {
+			$this->assertStringContainsString( 'nicht sicher entschlüsselt', $error->getMessage() );
+		}
 
 		$this->assertSame( 'submission_processing_failed', $notice[0] );
 		$this->assertStringContainsString( 'Die Einsendung konnte nicht als bearbeitet markiert werden.', $notice[1] );
 		$this->assertStringNotContainsString( 'Gesperrte Einsendungen koennen nicht als bearbeitet markiert werden.', $notice[1] );
 		$this->assertSame( 'error', $notice[2] );
+	}
+
+	/**
+	 * @test
+	 * Admin/supervisor restricted oversight uses its dedicated audit action before the crypto availability guard.
+	 */
+	public function test_render_allows_audited_oversight_of_restricted_submission(): void {
+		$this->stub_processing_page_render();
+		$_GET = array( 'submission_id' => '42' );
+		$_SERVER['REQUEST_METHOD'] = 'GET';
+		$submission = $this->make_submission_row( array( 'is_restricted' => '1', 'is_read' => '1' ) );
+		$this->mock_detail_rows( $submission, $this->make_form_row() );
+		$this->wpdb->shouldReceive( 'get_results' )->andReturn( array() );
+		$this->audit_logger->shouldReceive( 'require_log' )->once()->with( 7, 'view_restricted', 42, 10 )->andReturnNull();
+
+		try {
+			$this->make_page()->render();
+			$this->fail( 'Expected safe decryption guard after restricted oversight audit.' );
+		} catch ( \RuntimeException $error ) {
+			$this->assertStringContainsString( 'nicht sicher entschlüsselt', $error->getMessage() );
+		}
+	}
+
+	/**
+	 * @test
+	 * A failed required view audit aborts before read mutation, form/field access, decryption, or PII output.
+	 */
+	public function test_render_fails_closed_before_read_or_pii_when_view_audit_fails(): void {
+		$this->stub_processing_page_render();
+		$_GET = array( 'submission_id' => '42' );
+		$_SERVER['REQUEST_METHOD'] = 'GET';
+		$this->mock_detail_rows( $this->make_submission_row( array( 'is_read' => '0' ) ), $this->make_form_row() );
+		$this->wpdb->shouldNotReceive( 'update' );
+		$this->wpdb->shouldNotReceive( 'query' );
+		$this->wpdb->shouldNotReceive( 'get_results' );
+		$this->audit_logger->shouldReceive( 'require_log' )
+			->once()->with( 7, 'view', 42, 10 )->andThrow( new AuditException( 'audit unavailable' ) );
+		$this->encryption->shouldNotReceive( 'decrypt_submission' );
+		$message = '';
+		$this->mock_wp_die_throws( $message );
+
+		ob_start();
+		try {
+			$this->make_page()->render();
+			$this->fail( 'Expected the page to abort when the mandatory view audit fails.' );
+		} catch ( \RuntimeException $error ) {
+			$output = ob_get_clean();
+			$this->assertStringContainsString( 'nicht angezeigt', $message );
+			$this->assertStringNotContainsString( 'private@example.test', $output );
+		}
+	}
+
+	/**
+	 * @test
+	 * Restricted submissions are denied to readers before audit, mark-read, or payload/form access.
+	 */
+	public function test_reader_is_denied_restricted_submission_before_audit_or_read_mutation(): void {
+		$this->stub_page_functions();
+		$_GET = array( 'submission_id' => '42' );
+		Functions\when( 'user_can' )->alias(
+			static fn ( int $user_id, string $cap ): bool => 'dsgvo_form_view_submissions' === $cap
+		);
+		$this->mock_detail_rows( $this->make_submission_row( array( 'is_restricted' => '1', 'is_read' => '0' ) ), $this->make_form_row() );
+		$this->audit_logger->shouldNotReceive( 'require_log' );
+		$this->wpdb->shouldNotReceive( 'update' );
+		$this->wpdb->shouldNotReceive( 'query' );
+		$this->wpdb->shouldNotReceive( 'get_results' );
+		$this->encryption->shouldNotReceive( 'decrypt_submission' );
+		$message = '';
+		$this->mock_wp_die_throws( $message );
+
+		try {
+			$this->make_page()->render();
+			$this->fail( 'Expected restricted reader access to be denied.' );
+		} catch ( \RuntimeException $error ) {
+			$this->assertStringContainsString( 'keine Berechtigung', $message );
+			$this->assertStringNotContainsString( 'private@example.test', $message );
+		}
+	}
+
+	/**
+	 * @test
+	 * Even management-capable users cannot view pending deletion payloads.
+	 */
+	public function test_pending_deletion_is_denied_before_audit_or_payload_access(): void {
+		$this->stub_page_functions();
+		$_GET = array( 'submission_id' => '42' );
+		$this->mock_detail_rows( $this->make_submission_row( array( 'deletion_pending' => '1' ) ), $this->make_form_row() );
+		$this->audit_logger->shouldNotReceive( 'require_log' );
+		$this->wpdb->shouldNotReceive( 'update' );
+		$this->wpdb->shouldNotReceive( 'query' );
+		$this->wpdb->shouldNotReceive( 'get_results' );
+		$this->encryption->shouldNotReceive( 'decrypt_submission' );
+		$message = '';
+		$this->mock_wp_die_throws( $message );
+
+		try {
+			$this->make_page()->render();
+			$this->fail( 'Expected pending deletion access to be denied.' );
+		} catch ( \RuntimeException $error ) {
+			$this->assertStringContainsString( 'keine Berechtigung', $message );
+		}
+	}
+
+	/**
+	 * @test
+	 * A pending parent form blocks an admin when its child row is not itself marked pending.
+	 */
+	public function test_pending_parent_form_blocks_detail_view_and_read_mutation(): void {
+		$this->stub_page_functions();
+		$_GET = array( 'submission_id' => '42' );
+		$_POST = array( 'dsgvo_mark_processed' => '1' );
+		$_SERVER['REQUEST_METHOD'] = 'POST';
+		$submission = $this->make_submission_row( array( 'deletion_pending' => '0', 'is_read' => '0' ) );
+		$form       = $this->make_form_row( array( 'deletion_pending' => '1' ) );
+		$this->mock_detail_rows( $submission, $form );
+		$this->audit_logger->shouldNotReceive( 'require_log' );
+		$this->wpdb->shouldNotReceive( 'update' );
+		$this->wpdb->shouldNotReceive( 'query' );
+		$this->wpdb->shouldNotReceive( 'get_results' );
+		$this->encryption->shouldNotReceive( 'decrypt_submission' );
+		$message = '';
+		$this->mock_wp_die_throws( $message );
+
+		try {
+			$this->make_page()->render();
+			$this->fail( 'Pending parent form must deny child detail access.' );
+		} catch ( \RuntimeException $error ) {
+			$this->assertStringContainsString( 'keine Berechtigung', $message );
+		}
+	}
+
+	/**
+	 * @test
+	 * If access changes to pending during the mandatory audit, revalidation prevents read mutation and output.
+	 */
+	public function test_pending_state_race_after_audit_aborts_before_read_mutation(): void {
+		$this->stub_processing_page_render();
+		$_GET = array( 'submission_id' => '42' );
+		$submission  = $this->make_submission_row( array( 'is_read' => '0' ) );
+		$form        = $this->make_form_row();
+		$pending_now = false;
+		$this->wpdb->shouldReceive( 'prepare' )->andReturnUsing( static fn ( string $sql ): string => $sql );
+		$this->wpdb->shouldReceive( 'get_row' )->andReturnUsing(
+			static function ( string $sql ) use ( &$pending_now, $submission, $form ) {
+				if (
+					str_starts_with( ltrim( $sql ), 'SELECT form_id, is_restricted, deletion_pending' )
+					|| ( str_contains( $sql, 'deletion_pending' ) && str_contains( $sql, 'dsgvo_forms' ) )
+				) {
+					return array(
+						'form_id'                     => $submission['form_id'],
+						'is_restricted'               => $submission['is_restricted'],
+						'submission_deletion_pending' => $pending_now ? '1' : '0',
+						'form_deletion_pending'       => '0',
+					);
+				}
+				if ( str_contains( $sql, 'dsgvo_forms' ) ) {
+					return $form;
+				}
+				return $submission;
+			}
+		);
+		$this->wpdb->shouldNotReceive( 'update' );
+		$this->wpdb->shouldNotReceive( 'get_results' );
+		$this->encryption->shouldNotReceive( 'decrypt_submission' );
+		$this->audit_logger->shouldReceive( 'require_log' )
+			->once()->with( 7, 'view', 42, 10 )
+			->andReturnUsing( static function () use ( &$pending_now ): void { $pending_now = true; } );
+
+		try {
+			$this->make_page()->render();
+			$this->fail( 'Pending-state revalidation should stop the detail view.' );
+		} catch ( \RuntimeException $error ) {
+			$this->assertStringContainsString( 'keine Berechtigung', $error->getMessage() );
+		}
 	}
 
 	// ==================================================================
@@ -383,36 +641,6 @@ class SubmissionViewPageTest extends TestCase {
 
 		$this->expectException( \RuntimeException::class );
 		$this->expectExceptionMessage( 'wp_die called' );
-
-		$page = $this->make_page();
-		$page->render();
-	}
-
-	/**
-	 * @test
-	 */
-	public function test_render_calls_wp_die_when_submission_not_found(): void {
-		$this->stub_page_functions( array( 'wp_die' ) );
-
-		Functions\when( 'sanitize_text_field' )->returnArg();
-
-		// Mock wpdb so Submission::find returns null.
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( '' );
-		$this->wpdb->shouldReceive( 'get_row' )->andReturn( null );
-
-		$_GET['submission_id'] = '42';
-
-		Functions\expect( 'wp_die' )
-			->once()
-			->with( 'Einsendung nicht gefunden.' )
-			->andReturnUsing(
-				function (): never {
-					throw new \RuntimeException( 'wp_die: not found' );
-				}
-			);
-
-		$this->expectException( \RuntimeException::class );
-		$this->expectExceptionMessage( 'wp_die: not found' );
 
 		$page = $this->make_page();
 		$page->render();
@@ -504,9 +732,12 @@ class SubmissionViewPageTest extends TestCase {
 		Functions\when( 'check_admin_referer' )->justReturn( 1 );
 		Functions\when( 'current_user_can' )->justReturn( true );
 
-		// Submission::find(42) returns null.
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
-		$this->wpdb->shouldReceive( 'get_row' )->andReturn( null );
+		// Status is known but the encrypted payload row is absent.
+		$this->mock_export_rows(
+			array( 'form_id' => 10, 'is_restricted' => false, 'deletion_pending' => false ),
+			null,
+			null
+		);
 
 		$message = '';
 		$this->mock_wp_die_throws( $message );
@@ -535,8 +766,11 @@ class SubmissionViewPageTest extends TestCase {
 
 		// Submission::find(42) returns a valid submission.
 		$sub_row = $this->make_submission_row( [ 'id' => '42' ] );
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
-		$this->wpdb->shouldReceive( 'get_row' )->andReturn( $sub_row );
+		$this->mock_export_rows(
+			array( 'form_id' => 10, 'is_restricted' => false, 'deletion_pending' => false ),
+			$sub_row,
+			null
+		);
 
 		// AccessControl::can_view_submission uses user_can().
 		// Return false for all capabilities → IDOR check fails.
@@ -576,8 +810,11 @@ class SubmissionViewPageTest extends TestCase {
 			'id'            => '42',
 			'is_restricted' => '1',
 		] );
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
-		$this->wpdb->shouldReceive( 'get_row' )->andReturn( $sub_row );
+		$this->mock_export_rows(
+			array( 'form_id' => 10, 'is_restricted' => true, 'deletion_pending' => false ),
+			$sub_row,
+			null
+		);
 
 		$message = '';
 		$this->mock_wp_die_throws( $message );
@@ -589,6 +826,37 @@ class SubmissionViewPageTest extends TestCase {
 		} catch ( \RuntimeException $e ) {
 			$this->assertStringContainsString( 'Gesperrte', $message );
 			$this->assertStringContainsString( 'Art. 18 DSGVO', $message );
+		}
+	}
+
+	/**
+	 * @test
+	 * A pending parent form denies export before audit, decryption, or form metadata access.
+	 */
+	public function test_export_denies_pending_parent_form_before_sensitive_work(): void {
+		$this->stub_page_functions();
+		$_GET = array( 'submission_id' => '42', 'format' => 'json' );
+		Functions\when( 'check_admin_referer' )->justReturn( 1 );
+		Functions\when( 'current_user_can' )->justReturn( true );
+		Functions\when( 'get_current_user_id' )->justReturn( 7 );
+		Functions\when( 'user_can' )->justReturn( true );
+		$this->mock_export_rows(
+			array( 'form_id' => 10, 'is_restricted' => false, 'submission_deletion_pending' => false, 'form_deletion_pending' => true ),
+			$this->make_submission_row( array( 'id' => '42', 'deletion_pending' => '0' ) ),
+			$this->make_form_row( array( 'deletion_pending' => '1' ) )
+		);
+		$this->audit_logger->shouldNotReceive( 'require_log' );
+		$this->encryption->shouldNotReceive( 'decrypt_submission' );
+		$this->wpdb->shouldNotReceive( 'get_results' );
+		$message = '';
+		$this->mock_wp_die_throws( $message );
+
+		try {
+			$this->make_page()->handle_export();
+			$this->fail( 'Pending parent form must deny data export.' );
+		} catch ( \RuntimeException $error ) {
+			$this->assertStringContainsString( 'Berechtigung', $message );
+			$this->assertStringNotContainsString( 'private@example.test', $message );
 		}
 	}
 
@@ -612,9 +880,11 @@ class SubmissionViewPageTest extends TestCase {
 			'form_id'       => '10',
 			'is_restricted' => '0',
 		] );
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
-		$this->wpdb->shouldReceive( 'get_row' )
-			->andReturn( $sub_row, null ); // Submission found, Form null.
+		$this->mock_export_rows(
+			array( 'form_id' => 10, 'is_restricted' => false, 'deletion_pending' => false ),
+			$sub_row,
+			null
+		);
 
 		$message = '';
 		$this->mock_wp_die_throws( $message );
@@ -646,9 +916,11 @@ class SubmissionViewPageTest extends TestCase {
 		$sub_row  = $this->make_submission_row( [ 'id' => '42', 'form_id' => '10' ] );
 		$form_row = $this->make_form_row( [ 'id' => '10' ] );
 
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
-		$this->wpdb->shouldReceive( 'get_row' )
-			->andReturn( $sub_row, $form_row );
+		$this->mock_export_rows(
+			array( 'form_id' => 10, 'is_restricted' => false, 'deletion_pending' => false ),
+			$sub_row,
+			$form_row
+		);
 
 		// DSGVO_FORM_ENCRYPTION_KEY is not defined → decrypt returns null.
 		$message = '';
@@ -660,6 +932,54 @@ class SubmissionViewPageTest extends TestCase {
 			$this->fail( 'Expected RuntimeException from wp_die' );
 		} catch ( \RuntimeException $e ) {
 			$this->assertStringContainsString( 'Entschluesselung fehlgeschlagen', $message );
+		}
+	}
+
+	/**
+	 * @test
+	 * CSV export fails closed when its mandatory audit event cannot be written.
+	 */
+	public function test_csv_export_fails_closed_before_decryption_when_audit_fails(): void {
+		$this->assert_export_fails_closed_when_audit_unavailable( 'csv' );
+	}
+
+	/**
+	 * @test
+	 * JSON export fails closed when its mandatory audit event cannot be written.
+	 */
+	public function test_json_export_fails_closed_before_decryption_when_audit_fails(): void {
+		$this->assert_export_fails_closed_when_audit_unavailable( 'json' );
+	}
+
+	/**
+	 * Shared assertions for both supported export formats.
+	 */
+	private function assert_export_fails_closed_when_audit_unavailable( string $format ): void {
+		$this->stub_page_functions();
+		$_GET = array( 'submission_id' => '42', 'format' => $format );
+		Functions\when( 'check_admin_referer' )->justReturn( 1 );
+		Functions\when( 'current_user_can' )->justReturn( true );
+		Functions\when( 'get_current_user_id' )->justReturn( 7 );
+		Functions\when( 'user_can' )->justReturn( true );
+		$submission = $this->make_submission_row( array( 'id' => '42', 'form_id' => '10' ) );
+		$this->mock_export_rows(
+			array( 'form_id' => 10, 'is_restricted' => false, 'deletion_pending' => false ),
+			$submission,
+			$this->make_form_row( array( 'id' => '10' ) )
+		);
+		$this->audit_logger->shouldReceive( 'require_log' )
+			->once()->with( 7, 'export', 42, 10 )->andThrow( new AuditException( 'audit unavailable' ) );
+		$this->encryption->shouldNotReceive( 'decrypt_submission' );
+		$this->wpdb->shouldNotReceive( 'get_results' );
+		$message = '';
+		$this->mock_wp_die_throws( $message );
+
+		try {
+			$this->make_page()->handle_export();
+			$this->fail( 'Expected export to abort when mandatory auditing fails.' );
+		} catch ( \RuntimeException $error ) {
+			$this->assertStringContainsString( 'sicher protokolliert', $message );
+			$this->assertStringNotContainsString( 'private@example.test', $message );
 		}
 	}
 
@@ -677,18 +997,18 @@ class SubmissionViewPageTest extends TestCase {
 	}
 
 	// ------------------------------------------------------------------
-	// SEC-FINDING-08: Unrestrict dies without supervisor capability
+	// Restriction changes require plugin-management capability.
 	// ------------------------------------------------------------------
 
-	public function test_unrestrict_dies_without_supervisor_capability(): void {
+	public function test_unrestrict_dies_without_manage_capability(): void {
 		$this->stub_page_functions();
 
 		$_GET['do'] = 'unrestrict';
 
 		Functions\when( 'sanitize_text_field' )->returnArg();
-		Functions\when( 'check_admin_referer' )->justReturn( 1 );
+		Functions\expect( 'check_admin_referer' )->once()->with( 'dsgvo_submission_action_42' )->andReturn( 1 );
 
-		// User does NOT have dsgvo_form_view_all_submissions capability.
+		// User does NOT have dsgvo_form_manage capability.
 		Functions\when( 'current_user_can' )->justReturn( false );
 
 		$message = '';
@@ -700,12 +1020,12 @@ class SubmissionViewPageTest extends TestCase {
 			$this->fail( 'Expected RuntimeException from wp_die' );
 		} catch ( \RuntimeException $e ) {
 			$this->assertStringContainsString( 'Berechtigung', $message );
-			$this->assertStringContainsString( 'Sperre aufzuheben', $message );
+			$this->assertStringContainsString( 'Verarbeitungsstatus zu aendern', $message );
 		}
 	}
 
 	// ------------------------------------------------------------------
-	// SEC-FINDING-08: Unrestrict succeeds with supervisor capability
+	// Restriction changes succeed only with object-bound nonce and manage capability.
 	// ------------------------------------------------------------------
 
 	public function test_unrestrict_succeeds_with_supervisor_capability(): void {
@@ -714,25 +1034,11 @@ class SubmissionViewPageTest extends TestCase {
 		$_GET['do'] = 'unrestrict';
 
 		Functions\when( 'sanitize_text_field' )->returnArg();
-		Functions\when( 'check_admin_referer' )->justReturn( 1 );
+		Functions\expect( 'check_admin_referer' )->once()->with( 'dsgvo_submission_action_42' )->andReturn( 1 );
 		Functions\when( 'current_user_can' )->justReturn( true );
 		Functions\when( 'get_current_user_id' )->justReturn( 7 );
 
-		// set_restricted and Submission::find need wpdb.
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
-		$this->wpdb->shouldReceive( 'update' )->andReturn( 1 ); // set_restricted
-		Functions\when( 'current_time' )->justReturn( '2026-01-01 00:00:00' );
-
-		// Submission::find after set_restricted.
-		$sub_row = $this->make_submission_row( [
-			'id'            => '42',
-			'form_id'       => '10',
-			'is_restricted' => '0',
-		] );
-		$this->wpdb->shouldReceive( 'get_row' )->andReturn( $sub_row );
-
-		// AuditLogger::log calls wpdb->insert.
-		$this->wpdb->shouldReceive( 'insert' )->andReturn( 1 );
+		$this->audit_logger->shouldReceive( 'set_submission_restricted' )->once()->with( 7, 42, false )->andReturn( true );
 
 		// Capture the success notice.
 		$notice_captured = null;
@@ -755,50 +1061,53 @@ class SubmissionViewPageTest extends TestCase {
 		$this->assertSame( 'success', $notice_captured['type'] );
 	}
 
+	/**
+	 * @test
+	 * Restrict transitions are tied to the submission nonce and use the atomic audited service.
+	 */
+	public function test_restrict_succeeds_with_manage_capability_and_object_bound_nonce(): void {
+		$this->stub_page_functions();
+		$_GET['do'] = 'restrict';
+		Functions\when( 'sanitize_text_field' )->returnArg();
+		Functions\expect( 'check_admin_referer' )->once()->with( 'dsgvo_submission_action_42' )->andReturn( 1 );
+		Functions\when( 'current_user_can' )->justReturn( true );
+		Functions\when( 'get_current_user_id' )->justReturn( 7 );
+		$this->audit_logger->shouldReceive( 'set_submission_restricted' )->once()->with( 7, 42, true )->andReturn( true );
+		$notice = null;
+		Functions\when( 'add_settings_error' )->alias(
+			static function ( string $setting, string $code, string $message, string $type ) use ( &$notice ): void {
+				$notice = array( $code, $message, $type );
+			}
+		);
+
+		$this->invoke_handle_actions( $this->make_page(), 42 );
+
+		$this->assertSame( 'submission_restricted', $notice[0] );
+		$this->assertSame( 'success', $notice[2] );
+	}
+
 	// ------------------------------------------------------------------
-	// SEC-FINDING-08: Restrict works for any viewer (no privilege check)
+	// Restrict is denied without management capability.
 	// ------------------------------------------------------------------
 
-	public function test_restrict_works_without_special_capability(): void {
+	public function test_restrict_requires_manage_capability_and_bound_nonce(): void {
 		$this->stub_page_functions();
 
 		$_GET['do'] = 'restrict';
 
 		Functions\when( 'sanitize_text_field' )->returnArg();
-		Functions\when( 'check_admin_referer' )->justReturn( 1 );
-		Functions\when( 'get_current_user_id' )->justReturn( 7 );
-		Functions\when( 'current_time' )->justReturn( '2026-01-01 00:00:00' );
+		Functions\expect( 'check_admin_referer' )->once()->with( 'dsgvo_submission_action_42' )->andReturn( 1 );
+		Functions\when( 'current_user_can' )->justReturn( false );
+		$this->audit_logger->shouldNotReceive( 'set_submission_restricted' );
+		$message = '';
+		$this->mock_wp_die_throws( $message );
 
-		// set_restricted and Submission::find need wpdb.
-		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
-		$this->wpdb->shouldReceive( 'update' )->andReturn( 1 );
-
-		$sub_row = $this->make_submission_row( [
-			'id'            => '42',
-			'form_id'       => '10',
-			'is_restricted' => '1',
-		] );
-		$this->wpdb->shouldReceive( 'get_row' )->andReturn( $sub_row );
-		$this->wpdb->shouldReceive( 'insert' )->andReturn( 1 ); // audit log
-
-		$notice_captured = null;
-		Functions\when( 'add_settings_error' )->alias(
-			function ( string $setting, string $code, string $message, string $type ) use ( &$notice_captured ): void {
-				$notice_captured = [
-					'code'    => $code,
-					'message' => $message,
-					'type'    => $type,
-				];
-			}
-		);
-
-		// No current_user_can mock — restrict does NOT check capability.
-		$page = $this->make_page();
-		$this->invoke_handle_actions( $page, 42 );
-
-		$this->assertNotNull( $notice_captured, 'Restrict notice should have been set.' );
-		$this->assertSame( 'submission_restricted', $notice_captured['code'] );
-		$this->assertStringContainsString( 'Gesperrt', $notice_captured['message'] );
+		try {
+			$this->invoke_handle_actions( $this->make_page(), 42 );
+			$this->fail( 'Expected denial for user without management capability.' );
+		} catch ( \RuntimeException $error ) {
+			$this->assertStringContainsString( 'Verarbeitungsstatus zu aendern', $message );
+		}
 	}
 
 	// ------------------------------------------------------------------
@@ -923,6 +1232,11 @@ class SubmissionViewPageTest extends TestCase {
 		$submission->email_lookup_hash    = $row['email_lookup_hash'];
 		$submission->consent_locale       = $row['consent_locale'];
 		$submission->is_restricted        = (bool) $row['is_restricted'];
+		$submission->deletion_pending     = (bool) ( $row['deletion_pending'] ?? false );
+		$submission->crypto_version       = (int) ( $row['crypto_version'] ?? 0 );
+		$submission->crypto_mac           = $row['crypto_mac'] ?? null;
+		$submission->processed_by         = null !== ( $row['processed_by'] ?? null ) ? (int) $row['processed_by'] : null;
+		$submission->processed_at         = $row['processed_at'] ?? null;
 
 		return $submission;
 	}

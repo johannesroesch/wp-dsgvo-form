@@ -31,6 +31,9 @@ class ActivatorTest extends TestCase {
 		$wpdb->shouldReceive( 'get_charset_collate' )
 			->andReturn( 'DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci' );
 		$wpdb->shouldReceive( 'get_results' )->byDefault()->andReturn( array() );
+		$wpdb->shouldReceive( 'esc_like' )->byDefault()->andReturnUsing(
+			static fn ( string $value ): string => addcslashes( $value, '_%\\' )
+		);
 
 		$GLOBALS['wpdb'] = $wpdb;
 
@@ -70,6 +73,14 @@ class ActivatorTest extends TestCase {
 		Functions\expect( 'get_option' )
 			->once()
 			->with( 'wpdsgvo_processing_schema_version', '0' )
+			->andReturn( '1' );
+		Functions\expect( 'get_option' )
+			->once()
+			->with( 'wpdsgvo_deletion_schema_version', '0' )
+			->andReturn( '1' );
+		Functions\expect( 'get_option' )
+			->once()
+			->with( 'wpdsgvo_crypto_mac_schema_version', '0' )
 			->andReturn( '1' );
 	}
 
@@ -335,6 +346,33 @@ class ActivatorTest extends TestCase {
 		$this->assertStringContainsString( 'consent_timestamp', $submissions_sql );
 		$this->assertStringContainsString( 'consent_text_version', $submissions_sql );
 		$this->assertStringContainsString( 'expires_at', $submissions_sql );
+	}
+
+	/**
+	 * @test
+	 * Both parent forms and child submissions persist retry markers in schema.
+	 */
+	public function test_form_and_submission_tables_have_deletion_pending_columns(): void {
+		$this->stub_activation_deps( array( 'dbDelta' ) );
+
+		$forms_sql       = '';
+		$submissions_sql = '';
+		Functions\expect( 'dbDelta' )->andReturnUsing(
+			function ( string $sql ) use ( &$forms_sql, &$submissions_sql ): array {
+				if ( str_contains( $sql, 'dsgvo_forms' ) && ! str_contains( $sql, 'form_recipients' ) ) {
+					$forms_sql = $sql;
+				}
+				if ( str_contains( $sql, 'dsgvo_submissions' ) && ! str_contains( $sql, 'submission_files' ) ) {
+					$submissions_sql = $sql;
+				}
+				return array();
+			}
+		);
+
+		Activator::activate();
+
+		$this->assertMatchesRegularExpression( '/deletion_pending tinyint\(1\) NOT NULL DEFAULT 0/', $forms_sql );
+		$this->assertMatchesRegularExpression( '/deletion_pending tinyint\(1\) NOT NULL DEFAULT 0/', $submissions_sql );
 	}
 
 	/**

@@ -612,13 +612,18 @@ POST   /wp-json/dsgvo-form/v1/upload-chunk/{form_id}   → Datei-Chunk hochladen
 GET    /wp-json/dsgvo-form/v1/forms/{id}/config         → Formular-Config (cached)
 ```
 
-### Rate-Limiting / Spam-Schutz
+### Consent-only Best-Effort Rate-Limiting / Spam-Schutz
 
-> **DPO-Entscheidung (SEC-CAP-11 + SEC-DSGVO-02):** Kein IP-basiertes Rate-Limiting — auch nicht
-> als Hash in kurzlebigen Transients. IP-Adressen sind personenbezogene Daten, auch gehasht.
-> **CAPTCHA ist der alleinige Spam-Schutz.**
+**Freigegebene technische Regel:** Ein IP-abgeleitetes Rate-Limit darf ausschließlich für Formulare mit `legal_basis=consent` ausgeführt werden. Vor der IP-Auflösung müssen ein gültiger WordPress-Nonce sowie die ausdrückliche Einwilligung anhand eines frisch gelesenen und gesperrten Formulars geprüft sein. Vor dem Speichern wird das Formular erneut gesperrt und mit dem validierten Snapshot abgeglichen; bei Änderungen wird abgebrochen.
 
-Zusätzlich zum CAPTCHA werden folgende **IP-freie** Maßnahmen empfohlen:
+- Bei `legal_basis=contract` erfolgen für das Rate-Limit keine IP-Auflösung, HMAC-Berechnung und keine Rate-Counter-Transient-Lese-/Schreibzugriffe. Nonce, CAPTCHA (sofern aktiviert), Honeypot, serverseitige Validierung und normale Speicherung bleiben bestehen.
+- Im Consent-Pfad wird ein formularbezogener, zweckgetrennter HMAC aus der Client-IP als Transient-Schlüssel verwendet; der Transient-Wert enthält nur den Zähler, nicht die rohe IP. Der HMAC ist pseudonym, nicht anonym.
+- Der Best-Effort-Counter weist ab einem Stand von fünf ab, sofern der Transient-Backendzugriff funktioniert. Er wird nach erfolgreichem Submission-Commit aktualisiert; schlägt das Schreiben fehl, bleibt die Einsendung gespeichert und der Fehler wird protokolliert. Dies ist weder eine Autorisierungs-/Rollenprüfung noch eine garantierte harte Quote.
+- Jede erfolgreiche Counter-Aktualisierung setzt eine **logische TTL von 300 Sekunden**. Die physische Entfernung eines abgelaufenen Eintrags kann abhängig von der WordPress-Transient-Implementierung (Datenbank oder persistenter Object Cache) verzögert sein. Daher weder ausschließlich flüchtige Speicherung noch sofortige physische Löschung voraussetzen.
+- Ist die IP im Consent-Pfad nicht verfügbar, antwortet das Rate-Limit mit HTTP 503, bevor ein Counter gelesen oder geschrieben wird. Diese Fehlerbedingung gilt nicht für Vertragsformulare, da deren Rate-Limit-Pfad nicht aufgerufen wird.
+- Das bestehende Staff-/Supervisor-`view`-Audit ist ein separater, unveränderter Pfad; diese Rate-Limit-Regel ändert dessen IP-Behandlung nicht.
+
+Unabhängig von diesem consent-only Best-Effort-Counter bleiben folgende Basisprüfungen relevant:
 
 ```php
 // 1. WordPress-Nonce validieren (CSRF-Schutz + Replay-Schutz)
@@ -644,7 +649,7 @@ function validate_submission(array $data): bool {
 }
 ```
 
-**Performance-Vorteil:** Kein Transient-Overhead pro Submission (Lese- + Schreibzugriff entfällt).
+**Performance-Auswirkung:** Für Vertragsformulare entfällt der Rate-Counter-Transientzugriff vollständig. Consent-berechtigte Requests haben begrenzte Transient-Lese-/Schreibzugriffe; deren Laufzeit hängt vom konfigurierten Transient-Backend ab. Diese Aussage betrifft ausschließlich den Rate-Counter und nicht andere Plugin-Transients, etwa den Formular-Konfigurationscache.
 ```
 
 ### Request-Optimierung

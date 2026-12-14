@@ -129,10 +129,11 @@ class SubmissionProcessingService {
 	 */
 	private function lock_submission( string $table, int $submission_id ): array {
 		global $wpdb;
+		$forms_table = $wpdb->prefix . 'dsgvo_forms';
 
 		$row = $wpdb->get_row(
 			$wpdb->prepare(
-				"SELECT id, form_id, is_restricted, processed_by, processed_at FROM `{$table}` WHERE id = %d FOR UPDATE",
+				"SELECT s.id, s.form_id, s.is_restricted, s.deletion_pending, s.processed_by, s.processed_at, f.deletion_pending AS form_deletion_pending FROM `{$table}` AS s INNER JOIN `{$forms_table}` AS f ON f.id = s.form_id WHERE s.id = %d FOR UPDATE",
 				$submission_id
 			),
 			ARRAY_A
@@ -152,6 +153,10 @@ class SubmissionProcessingService {
 	 * @return void
 	 */
 	private function assert_processable( array $row ): void {
+		if ( 1 === (int) $row['deletion_pending'] || 1 === (int) $row['form_deletion_pending'] ) {
+			throw new SubmissionProcessingException( 'Pending deletion submissions cannot be marked processed.' );
+		}
+
 		if ( 1 === (int) $row['is_restricted'] ) {
 			throw new SubmissionProcessingException( 'Restricted submissions cannot be marked processed.' );
 		}

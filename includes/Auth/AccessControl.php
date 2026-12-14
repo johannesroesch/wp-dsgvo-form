@@ -18,9 +18,9 @@ defined( 'ABSPATH' ) || exit;
  * Handles authorization checks for the DSGVO Form plugin.
  *
  * Three access tiers:
- * - Admin (`dsgvo_form_manage`): Full access, no audit logging.
+ * - Admin (`dsgvo_form_manage`): Full access; detail views are audit-logged.
  * - Supervisor (`dsgvo_form_view_all_submissions`): Full read, every access logged.
- * - Reader (`dsgvo_form_view_submissions`): Only assigned forms, via recipient table.
+ * - Reader (`dsgvo_form_view_submissions`): Only assigned, unrestricted submissions.
  *
  * Security requirements: SEC-AUTH-03, SEC-AUTH-10, SEC-AUTH-14, SEC-AUTH-DSGVO-03.
  */
@@ -84,15 +84,21 @@ class AccessControl {
 	 * @param int $user_id       The WordPress user ID.
 	 * @param int $submission_id The submission ID.
 	 * @return bool True if the user may access the submission.
+	 * @phpstan-impure Reads current database and capability state.
 	 */
 	public function can_view_submission( int $user_id, int $submission_id ): bool {
-		// Admin: full access.
-		if ( user_can( $user_id, 'dsgvo_form_manage' ) ) {
-			return true;
+		$state = $this->get_submission_access_state( $submission_id );
+		if ( null === $state || $state['deletion_pending'] ) {
+			return false;
 		}
 
-		// Supervisor: all submissions (caller must log).
-		if ( $this->is_supervisor( $user_id ) ) {
+		// Restricted submissions are accessible only for oversight, never to readers.
+		if ( $state['is_restricted'] ) {
+			return user_can( $user_id, 'dsgvo_form_manage' ) || user_can( $user_id, 'dsgvo_form_view_all_submissions' );
+		}
+
+		// Admin and supervisor can access ordinary submissions.
+		if ( user_can( $user_id, 'dsgvo_form_manage' ) || $this->is_supervisor( $user_id ) ) {
 			return true;
 		}
 
@@ -101,13 +107,89 @@ class AccessControl {
 			return false;
 		}
 
-		$form_id = $this->get_form_id_for_submission( $submission_id );
+		return $this->is_recipient_of_form( $user_id, $state['form_id'] );
+	}
 
-		if ( 0 === $form_id ) {
+	/**
+	 * Returns access-relevant status without loading encrypted submission data.
+	 *
+	 * Database errors fail closed and are indistinguishable from a missing row.
+	 *
+	 * @param int $submission_id Submission ID.
+	 * @return array{
+	 *     form_id: int,
+	 *     is_restricted: bool,
+	 *     deletion_pending: bool,
+	 *     submission_deletion_pending: bool,
+	 *     form_deletion_pending: bool
+	 * }|null
+	 */
+	public function get_submission_access_state( int $submission_id ): ?array {
+		global $wpdb;
+		$submissions_table = $wpdb->prefix . 'dsgvo_submissions';
+		$forms_table       = $wpdb->prefix . 'dsgvo_forms';
+		$row               = $wpdb->get_row(
+			$wpdb->prepare(
+				"SELECT s.form_id, s.is_restricted, s.deletion_pending AS submission_deletion_pending, f.deletion_pending AS form_deletion_pending FROM `{$submissions_table}` AS s INNER JOIN `{$forms_table}` AS f ON f.id = s.form_id WHERE s.id = %d",
+				$submission_id
+			),
+			ARRAY_A
+		);
+
+		if (
+			! is_array( $row )
+			|| '' !== (string) $wpdb->last_error
+			|| ! array_key_exists( 'form_deletion_pending', $row )
+			|| null === $row['form_deletion_pending']
+		) {
+			return null;
+		}
+
+		$submission_pending = 1 === (int) $row['submission_deletion_pending'];
+		$form_pending       = 1 === (int) $row['form_deletion_pending'];
+
+		return array(
+			'form_id'                  => (int) $row['form_id'],
+			'is_restricted'            => 1 === (int) $row['is_restricted'],
+			'deletion_pending'         => $submission_pending || $form_pending,
+			'submission_deletion_pending' => $submission_pending,
+			'form_deletion_pending'    => $form_pending,
+		);
+	}
+
+	/**
+	 * Checks the deletion marker without loading submission payload data.
+	 *
+	 * Fails closed: an inaccessible or missing status is treated as pending.
+	 *
+	 * @param int $submission_id Submission ID.
+	 * @return bool True when pending or status could not be read.
+	 */
+	public function is_submission_deletion_pending( int $submission_id ): bool {
+		$state = $this->get_submission_access_state( $submission_id );
+		return null === $state || $state['deletion_pending'];
+	}
+
+	/**
+	 * Authorizes a retry of an already-pending deletion without granting view access.
+	 *
+	 * This is intentionally separate from can_view_submission(): pending rows
+	 * remain inaccessible for every detail/export/download path, including admins.
+	 *
+	 * @param int $user_id       User requesting the retry.
+	 * @param int $submission_id Submission ID.
+	 * @return bool True only for a delete-capable user and a confirmed pending row.
+	 */
+	public function can_retry_pending_deletion( int $user_id, int $submission_id ): bool {
+		if ( ! $this->can_delete_submission( $user_id ) ) {
 			return false;
 		}
 
-		return $this->is_recipient_of_form( $user_id, $form_id );
+		$state = $this->get_submission_access_state( $submission_id );
+		return null !== $state
+			&& $state['submission_deletion_pending']
+			&& ! $state['form_deletion_pending']
+			&& ! $state['is_restricted'];
 	}
 
 	/**
@@ -220,27 +302,5 @@ class AccessControl {
 		);
 
 		return (int) $count > 0;
-	}
-
-	/**
-	 * Returns the form ID for a given submission.
-	 *
-	 * @param int $submission_id The submission ID.
-	 * @return int The form ID, or 0 if not found.
-	 */
-	private function get_form_id_for_submission( int $submission_id ): int {
-		global $wpdb;
-
-		$table = $wpdb->prefix . 'dsgvo_submissions';
-
-		// SEC-SQL-01: Prepared statement.
-		$form_id = $wpdb->get_var(
-			$wpdb->prepare(
-				"SELECT form_id FROM `{$table}` WHERE id = %d",
-				$submission_id
-			)
-		);
-
-		return null !== $form_id ? (int) $form_id : 0;
 	}
 }

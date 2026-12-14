@@ -166,6 +166,27 @@ class LoginRedirectIntegrationTest extends TestCase {
 		return $user;
 	}
 
+	/**
+	 * Mocks the child/form access-state join used before role authorization.
+	 */
+	private function mock_submission_access_state( int $form_id, bool $restricted = false, bool $child_pending = false, bool $form_pending = false ): void {
+		$wpdb             = \Mockery::mock( 'wpdb' );
+		$wpdb->prefix     = 'wp_';
+		$wpdb->last_error = '';
+		$wpdb->shouldReceive( 'prepare' )->andReturnUsing(
+			static fn ( string $sql ): string => str_contains( $sql, 'submission_deletion_pending' ) ? 'ACCESS_STATE' : 'SQL'
+		);
+		$wpdb->shouldReceive( 'get_row' )->once()->with( 'ACCESS_STATE', 'ARRAY_A' )->andReturn(
+			array(
+				'form_id'                     => $form_id,
+				'is_restricted'               => (int) $restricted,
+				'submission_deletion_pending' => (int) $child_pending,
+				'form_deletion_pending'       => (int) $form_pending,
+			)
+		);
+		$GLOBALS['wpdb'] = $wpdb;
+	}
+
 	// ------------------------------------------------------------------
 	// SEC-AUTH-06: Reader login -> submissions redirect
 	// ------------------------------------------------------------------
@@ -441,22 +462,11 @@ class LoginRedirectIntegrationTest extends TestCase {
 	 */
 	public function test_reader_idor_denied_for_non_assigned_form(): void {
 		$this->setup_reader_user( 20 );
-
-		$wpdb         = \Mockery::mock( 'wpdb' );
-		$wpdb->prefix = 'wp_';
-		$wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
-
-		// get_form_id_for_submission: submission 50 belongs to form 10.
-		$wpdb->shouldReceive( 'get_var' )
-			->once()
-			->andReturn( '10' );
-
-		// is_recipient_of_form: reader 20 is NOT a recipient of form 10.
+		$this->mock_submission_access_state( 10 );
+		$wpdb = $GLOBALS['wpdb'];
 		$wpdb->shouldReceive( 'get_var' )
 			->once()
 			->andReturn( '0' );
-
-		$GLOBALS['wpdb'] = $wpdb;
 
 		$result = $this->access_control->can_view_submission( 20, 50 );
 
@@ -473,22 +483,11 @@ class LoginRedirectIntegrationTest extends TestCase {
 	 */
 	public function test_reader_idor_allowed_for_assigned_form(): void {
 		$this->setup_reader_user( 20 );
-
-		$wpdb         = \Mockery::mock( 'wpdb' );
-		$wpdb->prefix = 'wp_';
-		$wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
-
-		// get_form_id_for_submission: submission 50 belongs to form 10.
-		$wpdb->shouldReceive( 'get_var' )
-			->once()
-			->andReturn( '10' );
-
-		// is_recipient_of_form: reader 20 IS a recipient of form 10.
+		$this->mock_submission_access_state( 10 );
+		$wpdb = $GLOBALS['wpdb'];
 		$wpdb->shouldReceive( 'get_var' )
 			->once()
 			->andReturn( '1' );
-
-		$GLOBALS['wpdb'] = $wpdb;
 
 		$result = $this->access_control->can_view_submission( 20, 50 );
 
@@ -505,8 +504,9 @@ class LoginRedirectIntegrationTest extends TestCase {
 	 */
 	public function test_supervisor_bypasses_idor_check(): void {
 		$this->setup_supervisor_user( 30 );
+		$this->mock_submission_access_state( 10 );
 
-		// No wpdb mock needed — supervisor gets access without DB queries.
+		// Supervisors still preflight the joined child/form status before the role bypass.
 		$result = $this->access_control->can_view_submission( 30, 50 );
 
 		$this->assertTrue( $result );
@@ -522,6 +522,7 @@ class LoginRedirectIntegrationTest extends TestCase {
 	 */
 	public function test_admin_bypasses_idor_check(): void {
 		$this->setup_admin_user( 1 );
+		$this->mock_submission_access_state( 10 );
 
 		$result = $this->access_control->can_view_submission( 1, 50 );
 

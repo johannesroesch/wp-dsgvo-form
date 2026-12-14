@@ -14,8 +14,8 @@ declare(strict_types=1);
 namespace WpDsgvoForm\Admin;
 
 use WpDsgvoForm\Api\SubmissionDeleter;
+use WpDsgvoForm\Auth\AccessControl;
 use WpDsgvoForm\Audit\AuditLogger;
-use WpDsgvoForm\Models\Submission;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -107,15 +107,24 @@ class SubmissionListPage {
 
 		check_admin_referer( 'dsgvo_submission_delete_' . $submission_id );
 
-		// SEC-AUDIT-01: Log deletion BEFORE executing (data is gone after).
-		$submission = Submission::find( $submission_id );
+		$access_control = new AccessControl();
+		$state          = $access_control->get_submission_access_state( $submission_id );
 
-		if ( null === $submission ) {
+		if ( null === $state ) {
+			return;
+		}
+		if ( $state['deletion_pending'] && ! $access_control->can_retry_pending_deletion( get_current_user_id(), $submission_id ) ) {
+			add_settings_error(
+				'dsgvo_submission_messages',
+				'submission_retry_forbidden',
+				__( 'Sie haben keine Berechtigung, diese Löschung erneut auszuführen.', 'wp-dsgvo-form' ),
+				'error'
+			);
 			return;
 		}
 
 		// LEGAL-F01 / SEC-DSGVO-13: Restricted submissions cannot be deleted (Art. 18 DSGVO).
-		if ( $submission->is_restricted ) {
+		if ( $state['is_restricted'] && ! $state['deletion_pending'] ) {
 			add_settings_error(
 				'dsgvo_submission_messages',
 				'submission_locked',
@@ -129,10 +138,16 @@ class SubmissionListPage {
 			return;
 		}
 
-		$this->audit_logger->log( get_current_user_id(), 'delete', $submission_id, $submission->form_id );
-
-		// SEC-FILE-09: Cascading deletion (files → DB) via SubmissionDeleter.
-		$this->deleter->delete( $submission_id );
+		// Central coordinator owns pending marking, file removal, and DB deletion.
+		if ( ! $this->deleter->delete( $submission_id ) ) {
+			add_settings_error(
+				'dsgvo_submission_messages',
+				'submission_delete_failed',
+				__( 'Die Einsendung konnte nicht geloescht werden. Bitte versuchen Sie es erneut.', 'wp-dsgvo-form' ),
+				'error'
+			);
+			return;
+		}
 
 		add_settings_error(
 			'dsgvo_submission_messages',

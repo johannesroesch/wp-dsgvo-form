@@ -87,7 +87,11 @@ class SubmissionListTableTest extends TestCase {
 
 		$_GET['form_id'] = '0';
 
-		return new SubmissionListTable( $this->deleter, $this->audit_logger );
+		return new class( $this->deleter, $this->audit_logger ) extends SubmissionListTable {
+			protected function row_actions( $actions, $always_visible = false ) {
+				return empty( $actions ) ? '' : '<div class="row-actions">' . implode( ' | ', $actions ) . '</div>';
+			}
+		};
 	}
 
 	/**
@@ -145,6 +149,160 @@ class SubmissionListTableTest extends TestCase {
 	}
 
 	/**
+	 * @test
+	 * Child-pending rows expose only an explicit pending status and a delete-capable retry action.
+	 */
+	public function test_pending_child_row_is_redacted_and_retry_requires_delete_capability(): void {
+		$table = $this->create_table();
+		$submission = $this->make_pending_submission(
+			array(
+				'deletion_pending'      => true,
+				'form_deletion_pending' => false,
+			)
+		);
+		$this->wpdb->shouldReceive( 'prepare' )->twice()->andReturn( 'ACCESS_STATE' );
+		$this->wpdb->shouldReceive( 'get_row' )->twice()->with( 'ACCESS_STATE', 'ARRAY_A' )->andReturn(
+			array(
+				'form_id'                     => 10,
+				'is_restricted'               => 0,
+				'submission_deletion_pending' => 1,
+				'form_deletion_pending'       => 0,
+			)
+		);
+		Functions\when( 'user_can' )->alias(
+			static fn ( int $user_id, string $cap ): bool => 'dsgvo_form_delete_submissions' === $cap
+		);
+		Functions\when( 'current_user_can' )->justReturn( true );
+		Functions\when( 'get_current_user_id' )->justReturn( 7 );
+		Functions\when( 'admin_url' )->alias( static fn ( string $path ): string => 'https://example.test/wp-admin/' . $path );
+		Functions\when( 'wp_nonce_url' )->alias( static fn ( string $url, string $action ): string => $url . '&_wpnonce=fixture' );
+		Functions\when( 'esc_url' )->returnArg();
+		Functions\when( 'esc_js' )->returnArg();
+		$this->assertTrue( ( new \WpDsgvoForm\Auth\AccessControl() )->can_retry_pending_deletion( 7, 42 ) );
+
+		$id_output     = $this->invoke_column( $table, 'column_id', $submission );
+		$status_output = $this->invoke_column( $table, 'column_is_read', $submission );
+		$form_output   = $this->invoke_column( $table, 'column_form_title', $submission );
+		$date_output   = $this->invoke_column( $table, 'column_submitted_at', $submission );
+
+		$this->assertStringContainsString( '#42', $id_output );
+		$this->assertStringNotContainsString( 'action=view', $id_output );
+		$this->assertStringContainsString( 'action=delete', $id_output );
+		$this->assertStringContainsString( 'Löschung ausstehend', $status_output );
+		$this->assertSame( '&mdash;', $form_output );
+		$this->assertSame( '&mdash;', $date_output );
+		$this->assertStringNotContainsString( 'private@example.test', $id_output . $status_output . $form_output . $date_output );
+		$this->assertStringNotContainsString( 'secret-encrypted-payload', $id_output . $status_output . $form_output . $date_output );
+	}
+
+	/**
+	 * @test
+	 * Parent-form pending rows remain redacted, carry explicit pending status, and cannot be retried.
+	 */
+	public function test_pending_parent_form_row_is_redacted_and_has_no_retry_action(): void {
+		$table = $this->create_table();
+		$submission = $this->make_pending_submission(
+			array(
+				'deletion_pending'      => false,
+				'form_deletion_pending' => true,
+			)
+		);
+		Functions\when( 'current_user_can' )->justReturn( true );
+		Functions\when( 'admin_url' )->alias( static fn ( string $path ): string => 'https://example.test/wp-admin/' . $path );
+		Functions\when( 'esc_url' )->returnArg();
+
+		$id_output     = $this->invoke_column( $table, 'column_id', $submission );
+		$status_output = $this->invoke_column( $table, 'column_is_read', $submission );
+		$form_output   = $this->invoke_column( $table, 'column_form_title', $submission );
+		$date_output   = $this->invoke_column( $table, 'column_submitted_at', $submission );
+
+		$this->assertStringContainsString( '#42', $id_output );
+		$this->assertStringNotContainsString( 'action=view', $id_output );
+		$this->assertStringNotContainsString( 'action=delete', $id_output );
+		$this->assertStringContainsString( 'Löschung ausstehend', $status_output );
+		$this->assertSame( '&mdash;', $form_output );
+		$this->assertSame( '&mdash;', $date_output );
+		$this->assertStringNotContainsString( 'private@example.test', $id_output . $status_output . $form_output . $date_output );
+		$this->assertStringNotContainsString( 'secret-encrypted-payload', $id_output . $status_output . $form_output . $date_output );
+	}
+
+	/**
+	 * @test
+	 * A child-pending row exposes the retry link only to users with deletion capability.
+	 */
+	public function test_pending_child_row_has_no_retry_action_without_delete_capability(): void {
+		$table      = $this->create_table();
+		$submission = $this->make_pending_submission( array( 'deletion_pending' => true ) );
+		Functions\when( 'user_can' )->justReturn( false );
+		Functions\when( 'current_user_can' )->justReturn( false );
+		Functions\when( 'get_current_user_id' )->justReturn( 7 );
+
+		$id_output     = $this->invoke_column( $table, 'column_id', $submission );
+		$status_output = $this->invoke_column( $table, 'column_is_read', $submission );
+
+		$this->assertStringContainsString( '#42', $id_output );
+		$this->assertStringNotContainsString( 'action=delete', $id_output );
+		$this->assertStringNotContainsString( 'action=view', $id_output );
+		$this->assertStringContainsString( 'Löschung ausstehend', $status_output );
+		$this->assertStringNotContainsString( 'private@example.test', $id_output . $status_output );
+		$this->assertStringNotContainsString( 'secret-encrypted-payload', $id_output . $status_output );
+	}
+
+	/**
+	 * Builds an inert submission fixture for row-column tests.
+	 *
+	 * @param array<string, mixed> $overrides Field overrides.
+	 */
+	private function make_pending_submission( array $overrides = array() ): Submission {
+		$data = array_merge(
+			array(
+				'id'                   => 42,
+				'form_id'              => 10,
+				'encrypted_data'       => 'secret-encrypted-payload',
+				'iv'                   => 'iv',
+				'auth_tag'             => 'tag',
+				'submitted_at'         => '2026-01-01 12:00:00',
+				'is_read'              => false,
+				'expires_at'           => '2026-07-01 12:00:00',
+				'consent_text_version' => null,
+				'consent_timestamp'    => null,
+				'email_lookup_hash'    => null,
+				'consent_locale'       => null,
+				'is_restricted'        => false,
+				'deletion_pending'     => true,
+				'form_deletion_pending' => false,
+				'crypto_version'       => 0,
+				'crypto_mac'           => 'fixture-mac',
+			),
+			$overrides
+		);
+		$submission = new Submission();
+		foreach ( $data as $property => $value ) {
+			$submission->{$property} = $value;
+		}
+		return $submission;
+	}
+
+	/** Invokes a protected row column renderer. */
+	private function invoke_column( SubmissionListTable $table, string $method_name, Submission $submission ): string {
+		$method = new \ReflectionMethod( SubmissionListTable::class, $method_name );
+		$method->setAccessible( true );
+		return $method->invoke( $table, $submission );
+	}
+
+	/**
+	 * Creates the joined child/parent access state used by deletion operations.
+	 */
+	private function access_state( int $form_id, bool $restricted = false, bool $child_pending = false, bool $form_pending = false ): array {
+		return array(
+			'form_id'                     => $form_id,
+			'is_restricted'               => (int) $restricted,
+			'submission_deletion_pending' => (int) $child_pending,
+			'form_deletion_pending'       => (int) $form_pending,
+		);
+	}
+
+	/**
 	 * Sets up $_REQUEST and $_POST for a bulk-delete action.
 	 *
 	 * @param int[] $submission_ids IDs to include in bulk action.
@@ -169,19 +327,12 @@ class SubmissionListTableTest extends TestCase {
 		$table = $this->create_table();
 		$this->setup_bulk_delete( [ 42 ] );
 
-		// Submission::find(42) returns a restricted submission.
-		$restricted_row = $this->make_submission_row( [
-			'id'            => '42',
-			'form_id'       => '10',
-			'is_restricted' => '1',
-		] );
-
 		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
-		$this->wpdb->shouldReceive( 'get_row' )->andReturn( $restricted_row );
+		$this->wpdb->shouldReceive( 'get_row' )->andReturn( $this->access_state( 10, true ) );
 
 		// Deleter and audit logger must NOT be called for restricted submissions.
 		$this->deleter->shouldNotReceive( 'delete' );
-		$this->audit_logger->shouldNotReceive( 'log' );
+		$this->audit_logger->shouldNotReceive( 'require_log' );
 
 		$this->invoke_process_bulk_action( $table );
 
@@ -197,21 +348,14 @@ class SubmissionListTableTest extends TestCase {
 		$table = $this->create_table();
 		$this->setup_bulk_delete( [ 42 ] );
 
-		// Submission::find(42) returns an unrestricted submission.
-		$unrestricted_row = $this->make_submission_row( [
-			'id'            => '42',
-			'form_id'       => '10',
-			'is_restricted' => '0',
-		] );
-
 		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
-		$this->wpdb->shouldReceive( 'get_row' )->andReturn( $unrestricted_row );
+		$this->wpdb->shouldReceive( 'get_row' )->andReturn( $this->access_state( 10 ) );
 
 		// Audit logger and deleter should be called for unrestricted submission.
-		$this->audit_logger->shouldReceive( 'log' )
+		$this->audit_logger->shouldReceive( 'require_log' )
 			->once()
-			->with( 7, 'delete', 42, 10 )
-			->andReturn( true );
+			->with( 7, 'delete_intent', 42, 10 )
+			->andReturnNull();
 
 		$this->deleter->shouldReceive( 'delete' )
 			->once()
@@ -229,40 +373,19 @@ class SubmissionListTableTest extends TestCase {
 		$table = $this->create_table();
 		$this->setup_bulk_delete( [ 10, 20, 30 ] );
 
-		// Submission 10: unrestricted -> should be deleted.
-		$sub_10 = $this->make_submission_row( [
-			'id'            => '10',
-			'form_id'       => '5',
-			'is_restricted' => '0',
-		] );
-
-		// Submission 20: restricted -> should be skipped.
-		$sub_20 = $this->make_submission_row( [
-			'id'            => '20',
-			'form_id'       => '5',
-			'is_restricted' => '1',
-		] );
-
-		// Submission 30: unrestricted -> should be deleted.
-		$sub_30 = $this->make_submission_row( [
-			'id'            => '30',
-			'form_id'       => '8',
-			'is_restricted' => '0',
-		] );
-
 		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
 		$this->wpdb->shouldReceive( 'get_row' )
-			->andReturn( $sub_10, $sub_20, $sub_30 );
+			->andReturn( $this->access_state( 5 ), $this->access_state( 5, true ), $this->access_state( 8 ) );
 
 		// Only unrestricted submissions (10 and 30) should be deleted.
-		$this->audit_logger->shouldReceive( 'log' )
+		$this->audit_logger->shouldReceive( 'require_log' )
 			->once()
-			->with( 7, 'delete', 10, 5 )
-			->andReturn( true );
-		$this->audit_logger->shouldReceive( 'log' )
+			->with( 7, 'delete_intent', 10, 5 )
+			->andReturnNull();
+		$this->audit_logger->shouldReceive( 'require_log' )
 			->once()
-			->with( 7, 'delete', 30, 8 )
-			->andReturn( true );
+			->with( 7, 'delete_intent', 30, 8 )
+			->andReturnNull();
 
 		$this->deleter->shouldReceive( 'delete' )
 			->once()
@@ -287,7 +410,7 @@ class SubmissionListTableTest extends TestCase {
 		// Neither Submission::find nor deleter should be called for ID 0.
 		$this->wpdb->shouldNotReceive( 'get_row' );
 		$this->deleter->shouldNotReceive( 'delete' );
-		$this->audit_logger->shouldNotReceive( 'log' );
+		$this->audit_logger->shouldNotReceive( 'require_log' );
 
 		$this->invoke_process_bulk_action( $table );
 
@@ -309,9 +432,11 @@ class SubmissionListTableTest extends TestCase {
 		Functions\when( 'user_can' )->justReturn( true );
 		Functions\when( 'current_user_can' )->justReturn( true );
 
-		// Submission::mark_as_read needs wpdb->update.
+		// Access and mark-read preflights both read the joined child/form state.
 		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
-		$this->wpdb->shouldReceive( 'update' )->andReturn( 1 );
+		$this->wpdb->shouldReceive( 'get_row' )->twice()->andReturn( $this->access_state( 10 ), $this->access_state( 10 ) );
+		$this->audit_logger->shouldReceive( 'require_log' )->once()->with( 7, 'view', 42, 10 )->andReturnNull();
+		$this->wpdb->shouldReceive( 'query' )->once()->andReturn( 1 );
 
 		// Deleter should NOT be called for mark_read action.
 		$this->deleter->shouldNotReceive( 'delete' );
@@ -332,7 +457,7 @@ class SubmissionListTableTest extends TestCase {
 		$_REQUEST = [];
 
 		$this->deleter->shouldNotReceive( 'delete' );
-		$this->audit_logger->shouldNotReceive( 'log' );
+		$this->audit_logger->shouldNotReceive( 'require_log' );
 
 		$this->invoke_process_bulk_action( $table );
 

@@ -3,7 +3,7 @@
 **Status:** VERBINDLICH — Alle Findings MUESSEN vor dem Release umgesetzt sein.
 **Erstellt:** 2026-04-17 | **Autor:** dpo (Datenschutzbeauftragter)
 **Abhaengigkeiten:** SECURITY_REQUIREMENTS.md, ARCHITECTURE.md
-**Review:** v1.7 — DPO-FINDING-14/-15 gegen Main 1.4.0 geprueft; nur technische Statusaktualisierung, keine Rechtsfreigabe.
+**Review:** v1.10 — Abschlusspruefung des Core-5-Worktrees und Statuskorrektur. Root-PHPUnit-Ergebnis, Peer-Reviews und formelle Security-Codefreigabe sind gemaess Abschlussbericht abgeschlossen. Keine Veroeffentlichung, Release-Zertifizierung, pauschale Rechtsfreigabe oder PR-CI-Bestaetigung.
 
 ---
 
@@ -33,7 +33,7 @@ Das Plugin MUSS die folgenden Datenschutzprinzipien architektonisch verankern:
 
 | # | Prinzip | DSGVO-Artikel | Architektonische Umsetzung | Status |
 |---|---------|---------------|---------------------------|--------|
-| PbD-01 | **Datensparsamkeit** | Art. 5 Abs. 1 lit. c | Nur vom Admin konfigurierte Felder werden gespeichert. Keine versteckten Metadaten (User-Agent, Referrer, Browser-Fingerprint). IP-Adresse wird NICHT gespeichert (nur temporaer fuer Rate-Limiting). | Spezifiziert (SEC-DSGVO-01/02) |
+| PbD-01 | **Datensparsamkeit** | Art. 5 Abs. 1 lit. c | Keine versteckten Einsendungsmetadaten (User-Agent, Referrer, Browser-Fingerprint). Die rohe Einsender-IP wird nicht in Einsendungs-/Formularinhalten oder zugehoerigen Metadaten gespeichert. Gesonderte IP-Verarbeitungen (Audit-Log und consent-only Rate-Limit-Identifier) sind in Abschnitt 2.1 getrennt beschrieben. | Spezifiziert; Umsetzung in Review |
 | PbD-02 | **Zweckbindung** | Art. 5 Abs. 1 lit. b | Jedes Formular hat einen definierten Zweck. Empfaenger sehen nur ihnen zugewiesene Formulare. Supervisor-Zugriff erfordert dokumentierten Zweck. | Spezifiziert (SEC-AUTH-DSGVO-01) |
 | PbD-03 | **Speicherbegrenzung** | Art. 5 Abs. 1 lit. e | Konfigurierbare Aufbewahrungsfristen pro Formular (Default: 90 Tage). Automatische Loeschung via Cron-Job. | Spezifiziert (SEC-DSGVO-08) |
 | PbD-04 | **Integritaet & Vertraulichkeit** | Art. 5 Abs. 1 lit. f | AES-256-GCM Verschluesselung aller Formulardaten. Envelope Encryption: KEK (Key Encryption Key) in wp-config.php, pro Formular ein eigener DEK (Data Encryption Key), pro Datei ein eigener File-DEK. Zufaelliger IV pro Operation. Authentifizierte Verschluesselung mit GCM Auth-Tag. Kompromittierung eines DEK betrifft nur ein Formular. | Spezifiziert (SEC-ENC-01 bis 12, ARCHITECTURE.md §3.2) |
@@ -71,13 +71,19 @@ Das Plugin MUSS die folgenden Datenschutzprinzipien architektonisch verankern:
 | **Formularfeld-Daten** (Name, E-Mail, Telefon, Freitext etc.) | Formular-Einsender | `dsgvo_submissions.encrypted_data` | Ja (AES-256-GCM) | Ja (manuell + automatisch) | Art. 6 Abs. 1 lit. a (Einwilligung) |
 | **Hochgeladene Dateien** | Formular-Einsender | Dateisystem + `dsgvo_submission_files` | Ja (AES-256-GCM) | Ja (mit Submission) | Art. 6 Abs. 1 lit. a (Einwilligung) |
 | **Einwilligungsdaten** (Zeitstempel, Textversion) | Formular-Einsender | `dsgvo_submissions.encrypted_data` | Ja | Ja (mit Submission) | Art. 6 Abs. 1 lit. c (rechtl. Verpflichtung) |
-| **IP-Adresse** (temporaer) | Formular-Einsender | Nur im Arbeitsspeicher (Request-Scope) | N/A | Automatisch (nach Request) | Art. 6 Abs. 1 lit. f (berechtigtes Interesse) |
+| **IP-abgeleiteter Rate-Limit-Identifier** (nur consent-berechtigte Einsendungen) | Formular-Einsender | WordPress-Transient: form-spezifischer HMAC als Schluessel und ganzzahliger Zaehler als Wert; kein Roh-IP-Wert | HMAC-pseudonymisiert, nicht anonym | Logische TTL: 300 Sekunden ab letzter erfolgreicher Zaehleraktualisierung; physische Bereinigung kann backendabhaengig spaeter erfolgen | Consent-only Eligibility-Regel; keine eigenstaendige Art.-6-Abs.-1-lit.-f-Freigabe behauptet |
 | **CAPTCHA-Token** | Externer CAPTCHA-Service | Nur im Arbeitsspeicher (Verifikation) | N/A | Automatisch (nach Verifikation) | Art. 6 Abs. 1 lit. f (berechtigtes Interesse) |
 | **Empfaenger-E-Mail** | Admin-Konfiguration | `dsgvo_form_recipients.user_id` (Referenz auf wp_users) | Nein | Ja (Empfaenger entfernen) | Art. 6 Abs. 1 lit. f (berechtigtes Interesse) |
 | **Audit-Log** (user_id, action, IP, timestamp) | Admin/Supervisor-Zugriffe | `dsgvo_form_audit_log` | Nein | Automatisch nach 1 Jahr (IP nach 90 Tagen auf NULL gesetzt) | Art. 6 Abs. 1 lit. f (berechtigtes Interesse) |
 | **CAPTCHA-Token** | Externer CAPTCHA-Service | Nur im Arbeitsspeicher (Verifikation) | N/A | Automatisch (nach Verifikation) | Art. 6 Abs. 1 lit. f (berechtigtes Interesse) |
 
-> **Hinweis (Klarstellung security-expert v1.4):** Es gibt KEIN IP-basiertes Rate-Limiting mit gespeicherten IP-Hashes. IP-Adressen werden ausschliesslich im Request-Scope verarbeitet und NICHT in der Datenbank oder in Transients gespeichert (SEC-DSGVO-02, SEC-CAP-11). CAPTCHA ist der primaere Spam-Schutz.
+> **Klarstellung zur IP-Verarbeitung und zum Rate-Limit (Review v1.9):** Die rohe IP eines Einsenders wird nur im Request-Scope aufgeloest und fuer einen Zweck-getrennten, formularbezogenen HMAC verwendet. Sie wird nicht in Einsendungen, Formular-Metadaten, Benutzerprofilen oder Dateimetadaten abgelegt. Ausschliesslich nach gueltigem WordPress-Nonce und erneuter Consent-Pruefung anhand des im kurzen Formular-Preflight gesperrten und frisch gelesenen Formulars darf der Rate-Limit-Pfad laufen: nur bei `legal_basis=consent` und vorhandener validierter Consent-Version samt Zeitstempel. Vor dem Speichern wird das Formular erneut gesperrt und mit diesem Snapshot abgeglichen; bei Aenderung wird abgebrochen. Vertragsformulare erhalten kein IP-basiertes Rate-Limiting; dort erfolgen keine IP-Aufloesung, HMAC-Berechnung oder Rate-Transient-Lese-/Schreibzugriffe. Nonce, CAPTCHA (sofern aktiviert), Honeypot, serverseitige Feldvalidierung und reguläre Speicherung bleiben davon unberuehrt.
+>
+> Der Transient-Schluessel enthaelt den formularbezogenen HMAC-SHA-256-Identifier; sein Wert ist nur der Zaehler. Der HMAC ist pseudonym und nicht als anonym zu behandeln. Bei erfolgreicher Zaehlerpflege weist die Regel weitere Einsendungen ab einem Zaehlerstand von fuenf ab; jede erfolgreiche Zaehleraktualisierung setzt eine logische TTL von 300 Sekunden. Der Zaehler wird erst nach erfolgreichem DB-Commit aktualisiert. Schlaegt diese Transient-Schreiboperation fehl, bleibt die Einsendung gespeichert und der Fehler wird protokolliert; die Rate-Begrenzung ist daher kein garantiertes Kontingent bei Ausfall des Transient-Backends. Sie ist eine Anti-Missbrauchsbegrenzung, keine Berechtigungs- oder Rollenpruefung. Die WordPress-Transient-API kann je nach Installation in einem persistenten Object Cache oder in der Datenbank (typischerweise `wp_options`) liegen. Die TTL beschreibt daher die logische Gueltigkeit; die physische Entfernung abgelaufener Eintraege kann verzoegert sein. Das ist keine Zusicherung einer ausschliesslichen RAM-Verarbeitung oder sofortigen physischen Loeschung. Ein nicht aufloesbarer IP-Wert fuehrt nur im consent-berechtigten Rate-Limit-Pfad zu HTTP 503, bevor Rate-Counter gelesen oder geschrieben werden.
+>
+> Das bestehende Staff-/Supervisor-`view`-Audit bleibt unveraendert und ist ein separater Verarbeitungspfad mit eigener IP-Aufbewahrung (Abschnitt 3.2); die Rate-Limit-Aenderung fuehrt dort keine zusaetzliche Erfassung ein. Der technische Eligibility-Entscheid fuehrt keine neue eigenstaendige Interessenabwaegung oder pauschale Rechtsfreigabe ein. Verantwortliche muessen Rechtsgrundlage und Transparenz fuer ihre konkrete Installation pruefen.
+>
+> **Status der Abschlusspruefung (2026-12-14):** Laut Abschlussbericht wurde der vollstaendige Root-PHPUnit-Lauf mit `1254/4056`, Exit-Code 0 und null Errors, Failures, Warnings, Risky Tests und Skips abgeschlossen; Source-/Test-Hashes seien vor und nach dem Lauf stabil gewesen. Peer-Reviews seien abgeschlossen und Security habe das Core-5-Code-Veto formell aufgehoben. Die DPO-Pruefung bestaetigt fuer den hier beschriebenen Umfang keinen neuen fail-open-Befund. Diese Statusangabe ist keine eigene Wiederholung des Testlaufs, keine Rechtszertifizierung, keine Release-/Veroeffentlichungsfreigabe und keine Aussage ueber PR-CI nach einem Push.
 
 ### Interne Workflowdaten zur Bearbeitung
 
@@ -223,7 +229,7 @@ Fuer bestimmte Verarbeitungen wird das berechtigte Interesse herangezogen:
 
 | Verarbeitung | Berechtigtes Interesse | Interessenabwaegung |
 |-------------|----------------------|---------------------|
-| CAPTCHA-basiertes Spam-Filtering | Schutz vor Spam/Missbrauch | Minimal invasiv (nur Token-Verifikation). Keine IP-Speicherung. Interesse ueberwiegt. |
+| CAPTCHA-basiertes Spam-Filtering | Schutz vor Spam/Missbrauch | Die Server-zu-Server-Token-Verifikation verwendet ausschliesslich den CAPTCHA-Token und keine Endnutzer-IP (SEC-CAP-08). |
 | Audit-Logging | Nachvollziehbarkeit, Missbrauchserkennung | Nur Admin-Aktionen betroffen, nicht Endnutzer. Interesse ueberwiegt. |
 | CAPTCHA-Validierung | Schutz vor Spam/Bot-Einsendungen | Minimal invasiv (nur Token-Verifikation). Interesse ueberwiegt. |
 | Supervisor-Zugriff | Datenschutzkontrolle, Revision | Nur mit dokumentiertem Zweck. Strenges Audit-Logging als Ausgleich. |
@@ -306,19 +312,31 @@ Die Supervisor-Rolle ist **datenschutzrechtlich zulaessig**, wenn ALLE folgenden
 
 | # | Anforderung | Technische Umsetzung |
 |---|-------------|---------------------|
-| ART15-01 | Betroffene muessen erfahren koennen, ob und welche Daten ueber sie gespeichert sind. | Admin/Supervisor kann nach E-Mail-Adresse in Einsendungen suchen und dem Betroffenen die Daten mitteilen. |
+| ART15-01 | Betroffene muessen erfahren koennen, ob und welche Daten ueber sie gespeichert sind. | Ein Benutzer mit `dsgvo_form_manage` kann ueber die Betroffenen-Suche nach E-Mail-Lookup suchen; die Suche allein prueft nicht die Identitaet der anfragenden Person. |
 | ART15-02 | Export in lesbarem Format. | Export als CSV oder JSON (entschluesselt). |
-| ART15-03 | Integration in WordPress Privacy Export Tool. | Plugin registriert einen Exporter ueber `wp_register_personal_data_exporter()`. Sucht alle Einsendungen, die eine E-Mail-Adresse enthalten, die der angefragten Person zugeordnet werden kann. |
+| ART15-03 | Integration in WordPress Privacy Export Tool. | Plugin registriert den Exporter ueber den Filter `wp_privacy_personal_data_exporters`. Der E-Mail-Lookup-Hash ordnet indexierte Einsendungen zu; siehe die Suchgrenze unten. |
 
-> **[DPO-FINDING-06] KRITISCH — Suche nach Betroffenen:**
-> Da Formulardaten verschluesselt gespeichert werden, ist eine direkte Datenbanksuche nach E-Mail-Adressen oder Namen NICHT moeglich. Fuer Art. 15-Anfragen muessen ALLE Einsendungen eines Formulars entschluesselt und durchsucht werden.
+#### Datei-Anhaenge: manuelle Ergaenzung zum automatischen Export
+
+Der WordPress-Privacy-Exporter gibt Formularwerte und Anhang-Metadaten (Dateiname, MIME-Typ, Groesse) aus, **nicht den Inhalt der Originaldateien**. Wenn Datei-Inhalte personenbezogene Daten enthalten, ist der automatische Export allein keine vollstaendige Datei-Kopie.
+
+Sichere manuelle Ergaenzung durch den Verantwortlichen:
+
+1. Identitaet der betroffenen Person und gegebenenfalls die Vertretungsbefugnis unabhaengig vom E-Mail-Lookup pruefen; die Suche per E-Mail ist keine Identitaetspruefung.
+2. Die betroffene Einsendung und ihre Eltern-Formularmarkierung ueber einen autorisierten Prozess aktuell pruefen. Ist die Einsendung **oder** das Formular eingeschraenkt (`is_restricted`) oder die Loeschung ausstehend (`deletion_pending`), anhalten. Keine Sperre aufheben, keine Loesch-Wiederholung ausloesen und keinen anderen Zugriffspfad zum Umgehen des Holds verwenden.
+3. Nur wenn weder bei der Einsendung noch beim Elternformular `deletion_pending` gesetzt und kein `is_restricted`-Hold gesetzt ist, darf ein hierzu berechtigter Mitarbeiter die Originaldatei ueber einen separat vorhandenen, authentifizierten und auditierten Download-/Verwahrungsweg beziehen. Fuer Dateien in dieser Plugin-Version wurde im geprueften Worktree kein registrierter Plugin-Download-Endpunkt bzw. produktiver Aufrufer von `FileHandler::get_decrypted_file()` festgestellt. Deshalb keinen solchen Plugin-Weg voraussetzen und niemals direkt auf Upload-Dateien, Datenbankinhalte oder verschluesselte Dateien zugreifen. Gibt es keinen genehmigten externen Weg, die Originaldatei sicher zu beziehen, ist die Dateikopie nicht verfuegbar; der Verantwortliche muss den Fall gesondert klaeren.
+4. Nur die zum Auskunftsersuchen gehoerenden Originaldateien ueber einen vom Verantwortlichen freigegebenen sicheren Kanal an die verifizierte Person bzw. Vertretung uebermitteln. Empfaenger, Umfang, Zeitpunkt und Uebermittlungskanal im eigenen Fall-/Erfuellungsprozess dokumentieren; Datei-Inhalte gehoeren nicht in Plugin-Audit-Details.
+
+Dies ist eine manuelle organisatorische Ergaenzung, keine automatische Plugin-Funktion und keine Zusage zu Verfuegbarkeit, Lieferfrist oder kuenftigem Release. Gesetzliche Ausnahmen, Holds und die konkrete Rechtsgrundlage beurteilt der Verantwortliche fuer den Einzelfall.
+
+> **[DPO-FINDING-06] TECHNISCH GELOEST MIT RESTGRENZE — Suche nach Betroffenen:**
+> Da Formulardaten verschluesselt gespeichert werden, ist eine direkte Datenbanksuche nach E-Mail-Adressen oder Namen NICHT moeglich. Der aktuelle E-Mail-Suchpfad verwendet stattdessen den HMAC-Lookup-Index und entschluesselt nur die zu diesem Index passenden Einsendungen; eine Vollentschluesselung aller Einsendungen ist nicht der normale Suchpfad.
 >
 > **Anforderungen:**
-> 1. **Such-Index:** Ein verschluesselter Suchindex (z.B. Blind Index mit HMAC-SHA256 der E-Mail-Adresse) MUSS implementiert werden, um Auskunftsanfragen effizient bearbeiten zu koennen.
-> 2. **Alternativ:** Zeitbasierte Eingrenzung durch den Betroffenen ("Ich habe am Datum X ein Formular Y ausgefuellt") reduziert den Suchaufwand.
-> 3. **Performance:** Bei vielen Einsendungen (>1000 pro Formular) kann eine Vollentschluesselung zur Suche problematisch werden — Performance-Expert einbeziehen.
+> 1. **Such-Index:** Ein zweckgetrennter HMAC-SHA256-Lookup-Index fuer vorhandene gueltige E-Mail-Feldwerte MUSS verwendet werden, um Einsendungen ohne Volltabellen-Entschluesselung zuzuordnen.
+> 2. **Nicht indexierte Einsendungen:** Einsendungen ohne gueltige E-Mail bzw. ohne gespeicherten Lookup-Hash werden durch eine E-Mail-Suche nicht gefunden. Verantwortliche muessen mit den von der betroffenen Person bereitgestellten Zusatzangaben einen autorisierten, auditierten manuellen Folgeprozess nutzen; Holds und Zugriffsbeschraenkungen duerfen dabei nicht umgangen werden.
 >
-> **Status (v1.5):** IMPLEMENTIERT — KeyManager::calculate_lookup_hash() erzeugt HMAC-SHA256 ueber normalisierte E-Mail (lowercase+trim). Separater HMAC-Key via derive_hmac_key() (SEC-ENC-14, kein Key-Reuse). Feld `email_lookup_hash` in dsgvo_submissions fuer O(1)-Suche nach Betroffenen.
+> **Status:** TECHNISCH IMPLEMENTIERT — `KeyManager::calculate_lookup_hash()` erzeugt HMAC-SHA256 ueber normalisierte E-Mail (lowercase+trim). Separater HMAC-Key via `derive_hmac_key()` (SEC-ENC-14, kein Key-Reuse). Feld `email_lookup_hash` in `dsgvo_submissions` fuer indizierte Suche. Dies beseitigt nicht die Einschraenkung fuer fehlende/nicht indexierte E-Mail-Werte.
 
 ### 7.2 Recht auf Loeschung (Art. 17 DSGVO)
 
@@ -328,7 +346,7 @@ Die Supervisor-Rolle ist **datenschutzrechtlich zulaessig**, wenn ALLE folgenden
 | ART17-02 | Bulk-Loeschung | Admin-UI: Alle Einsendungen eines Formulars loeschen. |
 | ART17-03 | Automatische Loeschung | Cron-Job loescht nach Ablauf der Aufbewahrungsfrist. |
 | ART17-04 | WordPress Privacy Eraser | Plugin registriert einen Eraser ueber `wp_register_personal_data_eraser()`. |
-| ART17-05 | Kaskadierende Loeschung | Einsendung + Dateien + Audit-Referenzen (anonymisiert, nicht geloescht). |
+| ART17-05 | Kaskadierende Loeschung | Einsendung + Dateien werden entfernt. Zugehoerige Audit-Eintraege werden nicht mitgeloescht oder bei der Einsendungsloeschung anonymisiert; sie folgen der getrennten Aufbewahrung aus Abschnitt 3.2. |
 
 ### 7.3 Recht auf Datenportabilitaet (Art. 20 DSGVO)
 
@@ -482,7 +500,7 @@ Eine DSFA ist erforderlich, wenn die Verarbeitung "voraussichtlich ein hohes Ris
 | # | Massnahme | Umsetzung | DSGVO-Bezug |
 |---|-----------|-----------|-------------|
 | TOM-T01 | **Verschluesselung** | AES-256-GCM, Envelope Encryption, verschluesselte Dateien | Art. 32 Abs. 1 lit. a |
-| TOM-T02 | **Datenminimierung** | Keine IP-Speicherung (SEC-DSGVO-02), keine Metadaten, CAPTCHA als Spam-Schutz | Art. 32 Abs. 1 lit. a |
+| TOM-T02 | **Datenminimierung** | Keine rohe Endnutzer-IP in Einsendungs-/Formularinhalten oder -metadaten und keine sonstigen IP-basierten Transientwerte. Enge Ausnahme: formularbezogener, zweckgetrennter HMAC-Identifier plus Zaehler im WordPress-Transient ausschliesslich consent-only gemaess Abschnitt 2.1; Vertragsformulare ohne Rate-IP. Staff-IP bleibt gesondert auf das Audit-Log gemaess Abschnitt 3.2 begrenzt. | Art. 32 Abs. 1 lit. a |
 | TOM-T03 | **Zugriffskontrolle** | WordPress-Rollen (Reader/Supervisor/Admin), Capability-Checks | Art. 32 Abs. 1 lit. b |
 | TOM-T04 | **Integritaetsschutz** | GCM Authentication Tag, CSRF-Nonces, Input-Validierung | Art. 32 Abs. 1 lit. b |
 | TOM-T05 | **Verfuegbarkeit** | WordPress-Standard (Backups durch Hosting, nicht Plugin-Scope) | Art. 32 Abs. 1 lit. c |
@@ -491,6 +509,12 @@ Eine DSFA ist erforderlich, wenn die Verarbeitung "voraussichtlich ein hohes Ris
 | TOM-T08 | **Regemaessige Pruefung** | Audit-Logging, halbjaehrliche Supervisor-Review | Art. 32 Abs. 1 lit. d |
 | TOM-T09 | **Automatische Loeschung** | Cron-Job fuer abgelaufene Einsendungen | Art. 5 Abs. 1 lit. e |
 | TOM-T10 | **Session-Management** | 2-Stunden-Timeout fuer Plugin-Rollen | Art. 32 Abs. 1 lit. b |
+
+#### Manuelle Crypto-Header-Migration fuer bestehende V0-Daten
+
+Vor der ausdruecklich manuell gestarteten WP-CLI-Migration muss der Verantwortliche ein konsistentes, unabhaengig verifiziertes Backup/Baseline-Artefakt sichern, dessen Umfang **die Datenbank und die verschluesselte Dateiablage** des Plugins umfasst. Der konfigurierte KEK ist separat sicher aufzubewahren. Der Baseline-Fingerprint muss ein verifiziertes Artefakt oder Manifest referenzieren, das Datenbank **und** verschluesselte Dateien abdeckt; ein ausschliessliches Datenbank-Backup belegt nicht den Zustand der externen Dateiablage.
+
+Die Anwendung prueft nur das Fingerprint-Format und bindet den uebergebenen Wert an den KEK-authentifizierten Guard. Sie liest oder verifiziert das Backup/Manifest nicht und kann keine historische Integritaet vor dieser manuell bestaetigten Baseline belegen. Die Migration MAC-authentifiziert den vorgefundenen Header-/Dateistand, verschluesselt Payloads nicht neu, laeuft nicht automatisch und bricht bei ungueltigen vorhandenen MACs ab, statt sie zu ersetzen. Dies ist eine Betriebsanforderung fuer eine manuelle Wartung, keine Release- oder Ausfuehrungszusage.
 
 ### 11.2 Organisatorische Massnahmen (Verantwortung des Plugin-Nutzers)
 
@@ -594,3 +618,6 @@ Das Plugin unterstuetzt DSGVO-Konformitaet, aber die Verantwortung liegt beim Pl
 | 1.6 | 2026-04-17 | **DPO-FINDING-10 vollstaendig geloest (v1.0.6).** CAPTCHA-Script lokal gebundelt (public/js/captcha.min.js, 16.6 KB), kein externer HTTP-Request beim Seitenaufruf. IP nur bei aktiver CAPTCHA-Interaktion uebertragen. Bearer-Token-Authentifizierung bei Server-zu-Server-Verifikation. Datenfluss-Tabelle §8.1 aktualisiert. Vergleichstabelle §8.3 aktualisiert. |
 | 1.7 | 2026-12-13 | DPO-FINDING-14/-15 gegen Main 1.4.0 geprueft und technisch behoben markiert; keine pauschale rechtliche Freigabe. |
 | 1.7 | 2026-12-13 | DPO-FINDING-14/-15 gegen Main 1.4.0 geprueft und technisch behoben markiert; keine pauschale rechtliche Freigabe. |
+| 1.8 | 2026-12-14 | Consent-only IP-HMAC-Rate-Limit, Transient-Speicher/TTL und getrennte Audit-IP-Verarbeitung dokumentiert; Umsetzung und Abschlusspruefungen ausdruecklich als in Arbeit markiert. |
+| 1.9 | 2026-12-14 | Pauschale IP-Speicherungsformulierungen auf den CAPTCHA-Tokenpfad bzw. rohe Einsender-IP in Submission-Daten eingegrenzt; eng begrenzte consent-only HMAC-Transient-Ausnahme beibehalten und referenziert. |
+| 1.10 | 2026-12-14 | Core-5-Reviewstatus gemaess berichtetem PHPUnit-/Peer-/Security-Abschluss aktualisiert, ohne Release-/CI-Zertifizierung; Art.-15-Datei-Ergaenzung und DB-plus-verschluesselte-Datei-Baseline fuer manuelle V0-Migration praezisiert. |

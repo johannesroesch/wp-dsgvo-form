@@ -6,8 +6,11 @@ namespace WpDsgvoForm\Tests\Unit\Encryption;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
-use PHPUnit\Framework\TestCase;
+use Brain\Monkey\Functions;
+use WpDsgvoForm\Encryption\CryptoAuthenticator;
+use WpDsgvoForm\Encryption\CryptoContext;
 use WpDsgvoForm\Encryption\KeyManager;
+use WpDsgvoForm\Tests\TestCase;
 
 /**
  * Unit tests for KeyManager.
@@ -25,12 +28,24 @@ class KeyManagerTest extends TestCase
 
 	protected function setUp(): void
 	{
-		// Load escaping stubs (esc_html/esc_attr) for separate-process tests.
-		// Brain\Monkey tests handle this via Patchwork; we need real stubs here.
-		require_once dirname( __DIR__, 2 ) . '/stubs/escaping.php';
+		parent::setUp();
+		Functions\when( 'get_option' )->justReturn( null );
 
 		// Do NOT define KEK here — separate-process tests need it absent.
 		$this->key_manager = new KeyManager();
+	}
+
+	/** Installs a signed, test-only trusted baseline for explicit legacy-v0 fixtures. */
+	private function trust_test_legacy_baseline(): void
+	{
+		$guard = ( new CryptoAuthenticator( $this->key_manager ) )->create_migration_guard(
+			hash( 'sha256', 'test-only trusted legacy baseline fixture' ),
+			1,
+			1,
+			0,
+			'2026-12-14T00:00:00Z'
+		);
+		Functions\when( 'get_option' )->justReturn( $guard );
 	}
 
 	/**
@@ -167,67 +182,140 @@ class KeyManagerTest extends TestCase
 		$this->assertNotSame( $result1['dek_iv'], $result2['dek_iv'] );
 	}
 
-	public function test_encrypt_decrypt_dek_roundtrip_preserves_original(): void
+	public function test_unbound_dek_decryption_is_disabled(): void
 	{
 		self::define_test_kek();
 		$dek       = $this->key_manager->generate_dek();
 		$encrypted = $this->key_manager->encrypt_dek( $dek );
-		$decrypted = $this->key_manager->decrypt_dek(
-			$encrypted['encrypted_dek'],
-			$encrypted['dek_iv']
+
+		$this->expectExceptionMessage( 'Unbound DEK decryption is disabled' );
+		$this->key_manager->decrypt_dek( $encrypted['encrypted_dek'], $encrypted['dek_iv'] );
+	}
+
+	public function test_form_dek_wrapper_roundtrips_for_explicit_v0_and_v1_versions(): void
+	{
+		self::define_test_kek();
+		$dek = $this->key_manager->generate_dek();
+
+		$this->trust_test_legacy_baseline();
+		$legacy = $this->key_manager->encrypt_dek( $dek );
+		$legacy_mac = ( new CryptoAuthenticator( $this->key_manager ) )->form_mac_with_kek(
+			$this->key_manager->get_kek(),
+			9,
+			0,
+			$legacy['encrypted_dek'],
+			$legacy['dek_iv']
+		);
+		$this->assertSame(
+			$dek,
+			$this->key_manager->decrypt_form_dek( 9, $legacy['encrypted_dek'], $legacy['dek_iv'], 0, $legacy_mac )
 		);
 
-		$this->assertSame( $dek, $decrypted );
+		$current = $this->key_manager->encrypt_form_dek( 9, $dek, 1 );
+		$this->assertSame(
+			$dek,
+			$this->key_manager->decrypt_form_dek( 9, $current['encrypted_dek'], $current['dek_iv'], 1, $current['crypto_mac'] )
+		);
+	}
+
+	public function test_v1_form_dek_wrapper_is_bound_to_form_id(): void
+	{
+		self::define_test_kek();
+		$dek     = $this->key_manager->generate_dek();
+		$wrapped = $this->key_manager->encrypt_form_dek( 9, $dek, 1 );
+
+		$this->expectExceptionMessage( 'Crypto header authentication failed.' );
+		$this->key_manager->decrypt_form_dek( 10, $wrapped['encrypted_dek'], $wrapped['dek_iv'], 1, $wrapped['crypto_mac'] );
+	}
+
+	public function test_form_dek_wrapper_rejects_unknown_crypto_version(): void
+	{
+		self::define_test_kek();
+		$dek     = $this->key_manager->generate_dek();
+		$wrapped = $this->key_manager->encrypt_form_dek( 9, $dek, 1 );
+
+		$this->expectExceptionMessage( 'Unsupported crypto version in authenticated header.' );
+		$this->key_manager->decrypt_form_dek( 9, $wrapped['encrypted_dek'], $wrapped['dek_iv'], 99, $wrapped['crypto_mac'] );
+	}
+
+	public function test_form_wrapper_mac_binds_version_form_id_and_encrypted_components(): void
+	{
+		self::define_test_kek();
+		$wrapped = $this->key_manager->encrypt_form_dek( 9, $this->key_manager->generate_dek(), 1 );
+		$auth    = new CryptoAuthenticator( $this->key_manager );
+		$legacy_mac = $auth->form_mac_with_kek( $this->key_manager->get_kek(), 9, 0, $wrapped['encrypted_dek'], $wrapped['dek_iv'] );
+
+		$this->assertMatchesRegularExpression( '/^[a-f0-9]{64}$/', $wrapped['crypto_mac'] );
+		$this->assertNotSame( $wrapped['crypto_mac'], $auth->form_mac( 10, 1, $wrapped['encrypted_dek'], $wrapped['dek_iv'] ) );
+		$this->assertNotSame( $wrapped['crypto_mac'], $legacy_mac );
+		$this->assertNotSame( $wrapped['crypto_mac'], $auth->form_mac( 9, 1, base64_encode( 'different wrapper' ), $wrapped['dek_iv'] ) );
+	}
+
+	public function test_crypto_header_mac_key_is_hkdf_context_separated_from_other_hmac_keys(): void
+	{
+		self::define_test_kek();
+		$kek        = $this->key_manager->get_kek();
+		$header_key = $this->key_manager->derive_crypto_header_mac_key();
+
+		$this->assertSame( 32, strlen( $header_key ) );
+		$this->assertNotSame( $kek, $header_key );
+		$this->assertNotSame( $this->key_manager->derive_hmac_key(), $header_key );
+		$this->assertSame( $header_key, $this->key_manager->derive_crypto_header_mac_key_from_kek( $kek ) );
+		$this->assertNotSame(
+			$header_key,
+			$this->key_manager->derive_crypto_header_mac_key_from_kek( str_repeat( "\x02", 32 ) )
+		);
 	}
 
 	public function test_decrypt_dek_with_tampered_data_throws_exception(): void
 	{
 		self::define_test_kek();
+		$this->trust_test_legacy_baseline();
 		$dek       = $this->key_manager->generate_dek();
 		$encrypted = $this->key_manager->encrypt_dek( $dek );
 
 		$tampered    = base64_decode( $encrypted['encrypted_dek'], true );
 		$tampered[0] = chr( ord( $tampered[0] ) ^ 0xFF );
+		$tampered    = base64_encode( $tampered );
+		$mac         = ( new CryptoAuthenticator( $this->key_manager ) )->form_mac_with_kek( $this->key_manager->get_kek(), 9, 0, $tampered, $encrypted['dek_iv'] );
 
-		$this->expectException( \RuntimeException::class );
-		$this->expectExceptionMessageMatches( '/decryption failed/i' );
-		$this->key_manager->decrypt_dek( base64_encode( $tampered ), $encrypted['dek_iv'] );
+		$this->expectExceptionMessageMatches( '/DEK decryption failed/i' );
+		$this->key_manager->decrypt_form_dek( 9, $tampered, $encrypted['dek_iv'], 0, $mac );
 	}
 
 	public function test_decrypt_dek_with_invalid_base64_throws_exception(): void
 	{
 		self::define_test_kek();
-		$this->expectException( \RuntimeException::class );
+		$this->trust_test_legacy_baseline();
+		$encrypted_dek = '!!!invalid!!!';
+		$dek_iv        = base64_encode( str_repeat( "\x00", 12 ) );
+		$mac           = ( new CryptoAuthenticator( $this->key_manager ) )->form_mac_with_kek( $this->key_manager->get_kek(), 9, 0, $encrypted_dek, $dek_iv );
 		$this->expectExceptionMessageMatches( '/Invalid base64/' );
-		$this->key_manager->decrypt_dek(
-			'!!!invalid!!!',
-			base64_encode( str_repeat( "\x00", 12 ) )
-		);
+		$this->key_manager->decrypt_form_dek( 9, $encrypted_dek, $dek_iv, 0, $mac );
 	}
 
 	public function test_decrypt_dek_with_wrong_iv_length_throws_exception(): void
 	{
 		self::define_test_kek();
+		$this->trust_test_legacy_baseline();
 		$dek       = $this->key_manager->generate_dek();
 		$encrypted = $this->key_manager->encrypt_dek( $dek );
+		$invalid_iv = base64_encode( str_repeat( "\x00", 8 ) );
+		$mac         = ( new CryptoAuthenticator( $this->key_manager ) )->form_mac_with_kek( $this->key_manager->get_kek(), 9, 0, $encrypted['encrypted_dek'], $invalid_iv );
 
-		$this->expectException( \RuntimeException::class );
 		$this->expectExceptionMessageMatches( '/Invalid IV length/' );
-		$this->key_manager->decrypt_dek(
-			$encrypted['encrypted_dek'],
-			base64_encode( str_repeat( "\x00", 8 ) )
-		);
+		$this->key_manager->decrypt_form_dek( 9, $encrypted['encrypted_dek'], $invalid_iv, 0, $mac );
 	}
 
 	public function test_decrypt_dek_with_short_data_throws_exception(): void
 	{
 		self::define_test_kek();
-		$this->expectException( \RuntimeException::class );
+		$this->trust_test_legacy_baseline();
+		$encrypted_dek = base64_encode( str_repeat( "\x00", 10 ) );
+		$dek_iv        = base64_encode( str_repeat( "\x00", 12 ) );
+		$mac           = ( new CryptoAuthenticator( $this->key_manager ) )->form_mac_with_kek( $this->key_manager->get_kek(), 9, 0, $encrypted_dek, $dek_iv );
 		$this->expectExceptionMessageMatches( '/too short/' );
-		$this->key_manager->decrypt_dek(
-			base64_encode( str_repeat( "\x00", 10 ) ),
-			base64_encode( str_repeat( "\x00", 12 ) )
-		);
+		$this->key_manager->decrypt_form_dek( 9, $encrypted_dek, $dek_iv, 0, $mac );
 	}
 
 	public function test_encrypt_dek_rejects_invalid_length_dek(): void
@@ -261,6 +349,18 @@ class KeyManagerTest extends TestCase
 		$key1 = $this->key_manager->derive_hmac_key();
 		$key2 = $this->key_manager->derive_hmac_key();
 		$this->assertSame( $key1, $key2 );
+	}
+
+	public function test_rate_limit_hash_is_stable_purpose_separated_and_scoped_by_form(): void
+	{
+		self::define_test_kek();
+		$first = $this->key_manager->calculate_rate_limit_hash( 4, '203.0.113.8' );
+
+		$this->assertSame( $first, $this->key_manager->calculate_rate_limit_hash( 4, '203.0.113.8' ) );
+		$this->assertNotSame( $first, $this->key_manager->calculate_rate_limit_hash( 5, '203.0.113.8' ) );
+		$this->assertNotSame( $first, $this->key_manager->calculate_rate_limit_hash( 4, '203.0.113.9' ) );
+		$this->assertMatchesRegularExpression( '/^[0-9a-f]{64}$/', $first );
+		$this->assertNotSame( $this->key_manager->calculate_lookup_hash( '203.0.113.8' ), $first );
 	}
 
 	// ─── Lookup hash (SEC-ENC-13, DSGVO Art. 15/17) ────────

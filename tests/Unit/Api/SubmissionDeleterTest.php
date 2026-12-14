@@ -13,7 +13,7 @@ declare(strict_types=1);
 namespace WpDsgvoForm\Tests\Unit\Api;
 
 use WpDsgvoForm\Api\SubmissionDeleter;
-use WpDsgvoForm\Models\Submission;
+use WpDsgvoForm\Submission\DeletionCoordinator;
 use WpDsgvoForm\Upload\FileHandler;
 use WpDsgvoForm\Tests\TestCase;
 use Brain\Monkey\Functions;
@@ -26,140 +26,65 @@ class SubmissionDeleterTest extends TestCase {
 
 	private FileHandler $file_handler;
 	private SubmissionDeleter $deleter;
+	private DeletionCoordinator $coordinator;
 
 	protected function setUp(): void {
 		parent::setUp();
 
 		$this->file_handler = Mockery::mock( FileHandler::class );
-		$this->deleter      = new SubmissionDeleter( $this->file_handler );
+		$this->coordinator  = Mockery::mock( DeletionCoordinator::class );
+		$this->deleter      = new SubmissionDeleter( $this->file_handler, $this->coordinator );
 
 		// Default mocks for WordPress functions.
 		Functions\when( '__' )->returnArg( 1 );
 
-		// Mock wpdb.
-		$wpdb         = Mockery::mock( 'wpdb' );
-		$wpdb->prefix = 'wp_';
-		$wpdb->shouldReceive( 'prepare' )->byDefault()->andReturnUsing(
-			function ( string $query, ...$args ): string {
-				return vsprintf( str_replace( [ '%d', '%s' ], [ '%s', "'%s'" ], $query ), $args );
-			}
-		);
-		$GLOBALS['wpdb'] = $wpdb;
 	}
 
 	// ──────────────────────────────────────────────────
-	// delete() — Single submission cascading deletion
+	// delete() delegates to the shared deletion coordinator.
 	// ──────────────────────────────────────────────────
 
 	/**
 	 * @test
-	 * @privacy-relevant Art. 17 DSGVO — Physical files deleted before DB record
+	 * @privacy-relevant Art. 17 DSGVO — coordinator owns physical and DB cleanup
 	 */
-	public function test_delete_removes_files_then_db_record(): void {
-		$wpdb = $GLOBALS['wpdb'];
-
-		// get_file_paths: returns 2 file paths.
-		$wpdb->shouldReceive( 'get_col' )
-			->once()
-			->andReturn( [ '/uploads/file1.pdf', '/uploads/file2.jpg' ] );
-
-		// FileHandler must delete each file.
-		$this->file_handler->shouldReceive( 'delete_file' )
-			->with( '/uploads/file1.pdf' )
-			->once()
-			->andReturn( true );
-
-		$this->file_handler->shouldReceive( 'delete_file' )
-			->with( '/uploads/file2.jpg' )
-			->once()
-			->andReturn( true );
-
-		// Submission::delete via wpdb->delete.
-		$wpdb->shouldReceive( 'delete' )
-			->once()
-			->with( 'wp_dsgvo_submissions', [ 'id' => 42 ], [ '%d' ] )
-			->andReturn( 1 );
-
-		$result = $this->deleter->delete( 42 );
-
-		$this->assertTrue( $result );
-	}
-
-	/**
-	 * @test
-	 */
-	public function test_delete_without_files_deletes_db_record(): void {
-		$wpdb = $GLOBALS['wpdb'];
-
-		// No file paths.
-		$wpdb->shouldReceive( 'get_col' )
-			->once()
-			->andReturn( [] );
-
-		// FileHandler should NOT be called.
+	public function test_delete_delegates_submission_id_and_returns_coordinator_success(): void {
+		$this->coordinator->shouldReceive( 'delete_submission' )->once()->with( 42 )->andReturn( true );
 		$this->file_handler->shouldNotReceive( 'delete_file' );
 
-		// DB deletion succeeds.
-		$wpdb->shouldReceive( 'delete' )
-			->once()
-			->andReturn( 1 );
-
-		$result = $this->deleter->delete( 10 );
-
-		$this->assertTrue( $result );
+		$this->assertTrue( $this->deleter->delete( 42 ) );
 	}
 
 	/**
 	 * @test
 	 */
-	public function test_delete_returns_false_on_db_failure(): void {
-		$wpdb = $GLOBALS['wpdb'];
+	public function test_delete_propagates_coordinator_failure_without_own_file_mutation(): void {
+		$this->coordinator->shouldReceive( 'delete_submission' )->once()->with( 10 )->andReturn( false );
+		$this->file_handler->shouldNotReceive( 'delete_file' );
 
-		$wpdb->shouldReceive( 'get_col' )
-			->once()
-			->andReturn( [] );
-
-		// DB deletion fails.
-		$wpdb->shouldReceive( 'delete' )
-			->once()
-			->andReturn( false );
-
-		$result = $this->deleter->delete( 999 );
-
-		$this->assertFalse( $result );
+		$this->assertFalse( $this->deleter->delete( 10 ) );
 	}
 
 	/**
 	 * @test
-	 * @security-relevant SEC-FILE-09 — Files still deleted even if one fails
 	 */
-	public function test_delete_continues_file_deletion_on_handler_failure(): void {
-		$wpdb = $GLOBALS['wpdb'];
+	public function test_delete_surfaces_coordinator_failure_after_file_io_error(): void {
+		// File I/O and pending state belong to the coordinator, not this adapter.
+		$this->coordinator->shouldReceive( 'delete_submission' )->once()->with( 999 )->andReturn( false );
+		$this->file_handler->shouldNotReceive( 'delete_file' );
 
-		$wpdb->shouldReceive( 'get_col' )
-			->once()
-			->andReturn( [ '/uploads/fail.pdf', '/uploads/ok.jpg' ] );
+		$this->assertFalse( $this->deleter->delete( 999 ) );
+	}
 
-		// First file deletion fails.
-		$this->file_handler->shouldReceive( 'delete_file' )
-			->with( '/uploads/fail.pdf' )
-			->once()
-			->andReturn( false );
+	/**
+	 * @test
+	 * The legacy adapter must not continue deleting sibling files on its own.
+	 */
+	public function test_delete_adapter_never_treats_partial_file_cleanup_as_success(): void {
+		$this->coordinator->shouldReceive( 'delete_submission' )->once()->with( 5 )->andReturn( false );
+		$this->file_handler->shouldNotReceive( 'delete_file' );
 
-		// Second file deletion still called.
-		$this->file_handler->shouldReceive( 'delete_file' )
-			->with( '/uploads/ok.jpg' )
-			->once()
-			->andReturn( true );
-
-		// DB record still deleted.
-		$wpdb->shouldReceive( 'delete' )
-			->once()
-			->andReturn( 1 );
-
-		$result = $this->deleter->delete( 5 );
-
-		$this->assertTrue( $result );
+		$this->assertFalse( $this->deleter->delete( 5 ) );
 	}
 
 	// ──────────────────────────────────────────────────
@@ -168,52 +93,23 @@ class SubmissionDeleterTest extends TestCase {
 
 	/**
 	 * @test
-	 * @privacy-relevant SEC-DSGVO-08 — Batch cleanup deletes files for expired submissions
+	 * @privacy-relevant SEC-DSGVO-08 — batch work is delegated without file-path exposure
 	 */
 	public function test_delete_expired_cleans_up_files(): void {
-		$wpdb = $GLOBALS['wpdb'];
-
-		Functions\when( 'current_time' )->justReturn( '2026-04-17 12:00:00' );
-
-		// Submission::delete_expired finds 2 expired IDs with file paths.
-		$wpdb->shouldReceive( 'get_col' )
-			->once()
-			->andReturn( [ '1', '2' ] ); // expired IDs
-
-		$wpdb->shouldReceive( 'get_col' )
-			->once()
-			->andReturn( [ '/uploads/expired1.pdf', '/uploads/expired2.jpg' ] ); // file paths
-
-		$wpdb->shouldReceive( 'query' )
-			->once()
-			->andReturn( 2 ); // deleted count
-
-		// FileHandler deletes each physical file.
-		$this->file_handler->shouldReceive( 'delete_file' )
-			->with( '/uploads/expired1.pdf' )
-			->once();
-
-		$this->file_handler->shouldReceive( 'delete_file' )
-			->with( '/uploads/expired2.jpg' )
-			->once();
+		$this->coordinator->shouldReceive( 'delete_expired' )->once()->with( 100 )->andReturn( 2 );
+		$this->file_handler->shouldNotReceive( 'delete_file' );
 
 		$result = $this->deleter->delete_expired( 100 );
 
 		$this->assertSame( 2, $result['count'] );
-		$this->assertCount( 2, $result['file_paths'] );
+		$this->assertSame( array(), $result['file_paths'] );
 	}
 
 	/**
 	 * @test
 	 */
 	public function test_delete_expired_with_no_expired_does_nothing(): void {
-		$wpdb = $GLOBALS['wpdb'];
-
-		Functions\when( 'current_time' )->justReturn( '2026-04-17 12:00:00' );
-
-		$wpdb->shouldReceive( 'get_col' )
-			->once()
-			->andReturn( [] );
+		$this->coordinator->shouldReceive( 'delete_expired' )->once()->with( 200 )->andReturn( 0 );
 
 		// FileHandler should NOT be called.
 		$this->file_handler->shouldNotReceive( 'delete_file' );
@@ -221,6 +117,6 @@ class SubmissionDeleterTest extends TestCase {
 		$result = $this->deleter->delete_expired();
 
 		$this->assertSame( 0, $result['count'] );
-		$this->assertEmpty( $result['file_paths'] );
+		$this->assertSame( array(), $result['file_paths'] );
 	}
 }

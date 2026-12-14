@@ -90,7 +90,15 @@ class FormListPage {
 			return;
 		}
 
-		Form::delete( $form_id );
+		if ( ! Form::delete( $form_id ) ) {
+			add_settings_error(
+				'dsgvo_form_messages',
+				'form_delete_failed',
+				__( 'Formular konnte nicht sicher geloescht werden. Bitte erneut versuchen.', 'wp-dsgvo-form' ),
+				'error'
+			);
+			return;
+		}
 
 		add_settings_error(
 			'dsgvo_form_messages',

@@ -24,7 +24,7 @@ WP DSGVO Form ist ein WordPress-Plugin für datenschutzkonforme Kontaktformulare
 - **Empfänger-Login** mit eigenen Rollen (Reader, Supervisor)
 - **Irreversibler Bearbeitet-Status** mit Bearbeiter und Zeitpunkt in den Einsendungsdetails
 - **Datei-Upload** mit serverseitiger Verschlüsselung
-- **WordPress Privacy Data Exporter/Eraser** (Art. 15, 17 DSGVO)
+- **WordPress Privacy Data Exporter/Eraser** (Art. 15, 17 DSGVO; Anhänge im Export nur als Metadaten)
 - **Audit-Log** für Supervisor-Zugriffe
 - **Internationalisierung** — 6 Sprachen (de_DE, en_US, fr_FR, es_ES, it_IT, sv_SE)
 
@@ -81,11 +81,13 @@ Alle Custom Tables verwenden `$wpdb->prefix`:
 | Art. 6 Abs. 1 lit. b (Vertrag) | Unterstützt als alternative Rechtsgrundlage |
 | Art. 7 Abs. 1 (Nachweispflicht) | Einwilligungstexte unveränderlich versioniert |
 | Art. 12 Abs. 1 (Verständliche Sprache) | Consent-Texte pro Sprache konfigurierbar, Fail-Closed bei fehlender Übersetzung |
-| Art. 15 (Auskunftsrecht) | WordPress Privacy Data Exporter |
+| Art. 15 (Auskunftsrecht) | WordPress Privacy Data Exporter; Dateianhänge nur als Metadaten |
 | Art. 17 (Recht auf Löschung) | WordPress Privacy Data Eraser + fristenbasierte automatische Löschung nicht eingeschränkter Einsendungen; Art.-18-Einsendungen sind ausgenommen |
 | Art. 18 (Einschränkung) | Einsendungen können als eingeschränkt markiert werden |
 | Art. 25 (Privacy by Design) | Verschlüsselung at-rest, HMAC-basierter Blind Index |
 | Art. 30 (Verarbeitungsverzeichnis) | Audit-Log aller Datenzugriffe |
+
+Der automatische WordPress-Export enthält bei Dateianhängen nur Name, MIME-Typ und Dateigröße, nicht die Originaldateien. Falls erforderlich, stellt der Betreiber Originalanhänge über einen separat betriebenen, identitätsgeprüften und auditierten Prozess außerhalb dieses automatischen Exports bereit. Einschränkungen nach Art. 18, laufende Löschungen (Pending) und sonstige gesetzliche Bedingungen sind dabei zu beachten.
 
 ## Voraussetzungen
 
@@ -110,6 +112,21 @@ Alle Custom Tables verwenden `$wpdb->prefix`:
 Für Entwicklung und npm-basierte Prüfungen wird Node.js 24.15.0 verwendet; Node.js ist keine Laufzeitvoraussetzung für das Plugin.
 
 Die Plugin-Check-CI-Matrix prüft die unterstützten WordPress-Versionen 6.8 bis 7.2.
+
+## Upgrade auf 1.4.0: kryptografische Header
+
+Neue Datensätze verwenden Crypto-Version 1 mit zeilen-/kontextgebundenem AES-GCM-AAD und authentifizierten Header-MACs. Vorhandene V0-Datensätze ohne gültige MACs und authentifizierten Guard werden über normale Anwendungszugriffe nicht entschlüsselt. Die Header-Migration läuft nicht automatisch.
+
+Vor der Migration müssen Datenbank und verschlüsselte Dateiablage gesichert sowie der konfigurierte KEK sicher aufbewahrt werden. Verifizieren Sie unabhängig eine gemeinsame Baseline, die beide Backup-Bestandteile umfasst. Der Fingerprint ist der SHA-256 des verifizierten gemeinsamen Baseline-Artefakts oder Manifests; die Anwendung prüft nur dessen Format und bindet ihn an den authentifizierten Guard. Sie verifiziert weder die Backup-Inhalte noch deren historische Integrität vor dieser Baseline.
+
+Beispiel für ein unabhängig verifiziertes Manifest, das Datenbank- und Dateiablage-Backup gemeinsam referenziert, sowie den expliziten WP-CLI-Aufruf:
+
+```sh
+VERIFIED_BACKUP_SHA256="$(shasum -a 256 /secure/path/verified-backup-manifest | awk '{ print $1 }')"
+wp dsgvo-form rotate-kek --migrate-crypto-headers --baseline-fingerprint="$VERIFIED_BACKUP_SHA256" --confirm-trusted-baseline --batch-size=100
+```
+
+Der Befehl authentifiziert vorhandene Header-Metadaten in wiederaufnehmbaren Batches; Payload-Chiffretexte werden nicht neu verschlüsselt. Ungültige vorhandene MACs brechen ab und werden nicht ersetzt. Die Migration ist separat von KEK-Rotation/Lookup-Rehash auszuführen. Nach einer KEK-Rotation verwendet `--rehash-only` standardmäßig den aktuell in `wp-config.php` konfigurierten KEK. Alternativ kann `--new-key=<base64-key>` mit dem bei der Rotation verwendeten Schlüssel angegeben werden. Schlüssel vertraulich behandeln; keine echten Schlüssel in Beispiele oder Logs übernehmen.
 
 > **Wichtig:** Seiten mit DSGVO-Formularen sollten vom Seiten-Cache ausgeschlossen werden (z.B. WP Super Cache, W3 Total Cache, LiteSpeed Cache). Gecachte Seiten können abgelaufene CAPTCHA-Tokens und WordPress-Nonces enthalten.
 
@@ -137,6 +154,10 @@ Nein. Das Plugin nutzt einen selbstgehosteten CAPTCHA-Service. Das Widget-Script
 
 - Irreversibler Bearbeitet-Status für Einsendungen mit Bearbeiter und Zeitpunkt.
 - Bearbeitet wird in Admin- und Empfängerlisten vor ungelesen/gelesen angezeigt; ein eingeschränkter Status bleibt separat sichtbar.
+- Retry-sichere Löschung mit Pending-Markierungen: bei Fehlern bleiben Datensätze für normale Ansichten gesperrt und können nur mit Löschberechtigung erneut bearbeitet werden.
+- Art.-18-Einschränkungen begrenzen die Einsicht auf Admin-/Supervisor-Übersicht; eingeschränkte Einsendungen werden nicht gelöscht.
+- Erforderliche Audit-Ereignisse schlagen fail-closed fehl: geschützte Vorgänge werden bei nicht möglichem Logging abgebrochen.
+- Neue Crypto-Version 1 bindet AES-GCM-AAD an Zeilenkontext und authentifiziert Crypto-Header per MAC; vorhandene V0-Header erfordern die ausdrücklich bestätigte WP-CLI-Baseline-Migration.
 - Plugin Check läuft als Matrix für WordPress 6.8–7.2 mit fest gepinnter Action-Version, Prüfung der aufgelösten Core-Version und Erkennung von Datenbankfehler-Ausgaben.
 - JavaScript-Tooling und npm-Entwicklungsabhängigkeiten aktualisiert; CI verwendet Node.js 24.15.0.
 

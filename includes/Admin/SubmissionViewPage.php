@@ -14,6 +14,7 @@ namespace WpDsgvoForm\Admin;
 
 use WpDsgvoForm\Auth\AccessControl;
 use WpDsgvoForm\Audit\AuditLogger;
+use WpDsgvoForm\Audit\AuditException;
 use WpDsgvoForm\Models\ConsentVersion;
 use WpDsgvoForm\Models\Form;
 use WpDsgvoForm\Models\Field;
@@ -53,12 +54,6 @@ class SubmissionViewPage {
 			wp_die( esc_html__( 'Keine Einsendung angegeben.', 'wp-dsgvo-form' ) );
 		}
 
-		$submission = Submission::find( $submission_id );
-
-		if ( null === $submission ) {
-			wp_die( esc_html__( 'Einsendung nicht gefunden.', 'wp-dsgvo-form' ) );
-		}
-
 		// SEC-AUTH-14: IDOR protection — verify user can view THIS submission.
 		$access_control = new AccessControl();
 		$current_user   = get_current_user_id();
@@ -71,16 +66,31 @@ class SubmissionViewPage {
 		$this->handle_actions( $submission_id );
 		$this->handle_process_action( $submission_id );
 
-		// SEC-AUDIT-01: Log every submission view.
-		$this->audit_logger->log( $current_user, 'view', $submission_id, $submission->form_id );
-
 		// Reload submission after possible action (restrict/unrestrict).
 		$submission = Submission::find( $submission_id );
+		if ( null === $submission ) {
+			wp_die( esc_html__( 'Einsendung nicht gefunden.', 'wp-dsgvo-form' ), 404 );
+		}
+		if ( $submission->deletion_pending ) {
+			wp_die( esc_html__( 'Diese Einsendung wird gelöscht und kann nicht angezeigt werden.', 'wp-dsgvo-form' ), 403 );
+		}
+		if ( ! $access_control->can_view_submission( $current_user, $submission_id ) ) {
+			wp_die( esc_html__( 'Sie haben keine Berechtigung, diese Einsendung anzuzeigen.', 'wp-dsgvo-form' ), 403 );
+		}
 
-		// Mark as read on first view.
-		if ( ! $submission->is_read ) {
-			Submission::mark_as_read( $submission_id );
-			$submission->is_read = true;
+		// SEC-AUDIT-01: Fail closed before read-state mutation, decryption, or output.
+		try {
+			$this->audit_logger->require_log(
+				$current_user,
+				$submission->is_restricted ? 'view_restricted' : 'view',
+				$submission_id,
+				$submission->form_id
+			);
+		} catch ( AuditException $error ) {
+			wp_die( esc_html__( 'Der Zugriff konnte nicht protokolliert werden. Die Einsendung wird daher nicht angezeigt.', 'wp-dsgvo-form' ), 500 );
+		}
+		if ( ! $access_control->can_view_submission( $current_user, $submission_id ) ) {
+			wp_die( esc_html__( 'Sie haben keine Berechtigung, diese Einsendung anzuzeigen.', 'wp-dsgvo-form' ), 403 );
 		}
 
 		$form = Form::find( $submission->form_id );
@@ -89,8 +99,24 @@ class SubmissionViewPage {
 			wp_die( esc_html__( 'Zugehoeriges Formular nicht gefunden.', 'wp-dsgvo-form' ) );
 		}
 
-		$fields    = Field::find_by_form_id( $form->id );
+		$fields = Field::find_by_form_id( $form->id );
+		if ( ! $access_control->can_view_submission( $current_user, $submission_id ) || $access_control->is_submission_deletion_pending( $submission_id ) ) {
+			wp_die( esc_html__( 'Diese Einsendung wird gelöscht und kann nicht angezeigt werden.', 'wp-dsgvo-form' ), 403 );
+		}
 		$decrypted = $this->decrypt_submission( $submission, $form );
+		if ( null === $decrypted ) {
+			wp_die(
+				esc_html__( 'Die Einsendung kann derzeit nicht sicher entschlüsselt werden. Die gespeicherten Daten wurden nicht verändert; bitte führen Sie die freigegebene sichere Migration aus oder wenden Sie sich an die Administration.', 'wp-dsgvo-form' ),
+				500
+			);
+		}
+
+		// Do not mutate read state unless authenticated decryption succeeded.
+		if ( ! $submission->is_read ) {
+			Submission::mark_as_read( $submission_id );
+			$submission->is_read = true;
+		}
+
 		$back_url  = admin_url( 'admin.php?page=' . AdminMenu::MENU_SLUG . '-submissions' );
 
 		?>
@@ -156,7 +182,20 @@ class SubmissionViewPage {
 		}
 
 		try {
-			return $submission->decrypt_data( $this->encryption, $form );
+			return $this->encryption->decrypt_submission_versioned(
+				$submission->encrypted_data,
+				$submission->iv,
+				$submission->auth_tag,
+				$form->encrypted_dek,
+				$form->dek_iv,
+				$form->id,
+				$submission->id,
+				$form->crypto_version,
+				$submission->crypto_version,
+				(string) $form->crypto_mac,
+				(string) $submission->crypto_mac,
+				$submission->email_lookup_hash
+			);
 		} catch ( \Throwable $e ) {
 			return null;
 		}
@@ -341,9 +380,9 @@ class SubmissionViewPage {
 	 * @return void
 	 */
 	private function render_actions_box( Submission $submission ): void {
-		// SEC-FINDING-08: Restrict is available to all viewers; unrestrict requires elevated privilege.
-		$can_unrestrict       = current_user_can( 'dsgvo_form_view_all_submissions' );
-		$show_restrict_button = ! $submission->is_restricted || $can_unrestrict;
+		// Setting and clearing Art. 18 restrictions requires plugin management rights.
+		$can_manage_restriction = current_user_can( 'dsgvo_form_manage' );
+		$show_restrict_button   = $can_manage_restriction;
 		?>
 		<div class="postbox">
 			<h2 class="hndle"><?php esc_html_e( 'DSGVO-Aktionen', 'wp-dsgvo-form' ); ?></h2>
@@ -462,12 +501,16 @@ class SubmissionViewPage {
 
 		check_admin_referer( 'dsgvo_submission_action_' . $submission_id );
 
-		if ( 'restrict' === $action ) {
-			Submission::set_restricted( $submission_id, true );
+		if ( 'restrict' === $action || 'unrestrict' === $action ) {
+			if ( ! current_user_can( 'dsgvo_form_manage' ) ) {
+				wp_die( esc_html__( 'Sie haben keine Berechtigung, den Verarbeitungsstatus zu aendern.', 'wp-dsgvo-form' ), 403 );
+			}
+		}
 
-			// SEC-AUDIT-01: Log restrict action (Art. 18 DSGVO).
-			$submission = Submission::find( $submission_id );
-			$this->audit_logger->log( get_current_user_id(), 'restrict', $submission_id, $submission ? $submission->form_id : null, 'restricted' );
+		if ( 'restrict' === $action ) {
+			if ( ! $this->audit_logger->set_submission_restricted( get_current_user_id(), $submission_id, true ) ) {
+				wp_die( esc_html__( 'Die Sperre konnte nicht sicher protokolliert und gesetzt werden.', 'wp-dsgvo-form' ), 500 );
+			}
 
 			add_settings_error(
 				'dsgvo_submission_messages',
@@ -476,16 +519,9 @@ class SubmissionViewPage {
 				'success'
 			);
 		} elseif ( 'unrestrict' === $action ) {
-			// SEC-FINDING-08: Only privileged users may lift restriction.
-			if ( ! current_user_can( 'dsgvo_form_view_all_submissions' ) ) {
-				wp_die( esc_html__( 'Sie haben keine Berechtigung, die Sperre aufzuheben.', 'wp-dsgvo-form' ), 403 );
+			if ( ! $this->audit_logger->set_submission_restricted( get_current_user_id(), $submission_id, false ) ) {
+				wp_die( esc_html__( 'Die Sperre konnte nicht sicher protokolliert und aufgehoben werden.', 'wp-dsgvo-form' ), 500 );
 			}
-
-			Submission::set_restricted( $submission_id, false );
-
-			// SEC-AUDIT-01: Log unrestrict action (Art. 18 DSGVO).
-			$submission = Submission::find( $submission_id );
-			$this->audit_logger->log( get_current_user_id(), 'restrict', $submission_id, $submission ? $submission->form_id : null, 'unrestricted' );
 
 			add_settings_error(
 				'dsgvo_submission_messages',
@@ -553,12 +589,6 @@ class SubmissionViewPage {
 			wp_die( esc_html__( 'Sie haben keine Berechtigung fuer den Export.', 'wp-dsgvo-form' ), 403 );
 		}
 
-		$submission = Submission::find( $submission_id );
-
-		if ( null === $submission ) {
-			wp_die( esc_html__( 'Einsendung nicht gefunden.', 'wp-dsgvo-form' ), 404 );
-		}
-
 		// IDOR protection — verify user can view THIS submission.
 		$access_control = new AccessControl();
 		$current_user   = get_current_user_id();
@@ -567,8 +597,25 @@ class SubmissionViewPage {
 			wp_die( esc_html__( 'Sie haben keine Berechtigung, diese Einsendung anzuzeigen.', 'wp-dsgvo-form' ), 403 );
 		}
 
+		$submission = Submission::find( $submission_id );
+
+		if ( null === $submission ) {
+			wp_die( esc_html__( 'Einsendung nicht gefunden.', 'wp-dsgvo-form' ), 404 );
+		}
+		if ( $submission->deletion_pending ) {
+			wp_die( esc_html__( 'Diese Einsendung wird gelöscht und kann nicht exportiert werden.', 'wp-dsgvo-form' ), 403 );
+		}
+		if ( ! $access_control->can_view_submission( $current_user, $submission_id ) ) {
+			wp_die( esc_html__( 'Sie haben keine Berechtigung, diese Einsendung anzuzeigen.', 'wp-dsgvo-form' ), 403 );
+		}
+
+		$state = $access_control->get_submission_access_state( $submission_id );
+		if ( null === $state || $state['deletion_pending'] ) {
+			wp_die( esc_html__( 'Diese Einsendung wird gelöscht und kann nicht exportiert werden.', 'wp-dsgvo-form' ), 403 );
+		}
+
 		// Art. 18 DSGVO: Export is processing — restricted submissions must not be exported.
-		if ( $submission->is_restricted ) {
+		if ( $state['is_restricted'] || $submission->is_restricted ) {
 			wp_die( esc_html__( 'Gesperrte Einsendungen (Art. 18 DSGVO) koennen nicht exportiert werden.', 'wp-dsgvo-form' ), 403 );
 		}
 
@@ -576,6 +623,17 @@ class SubmissionViewPage {
 
 		if ( null === $form ) {
 			wp_die( esc_html__( 'Zugehoeriges Formular nicht gefunden.', 'wp-dsgvo-form' ), 404 );
+		}
+
+		// Audit before decrypting or delivering any personal data.
+		try {
+			$this->audit_logger->require_log( $current_user, 'export', $submission_id, $submission->form_id );
+		} catch ( AuditException $error ) {
+			wp_die( esc_html__( 'Der Export konnte nicht sicher protokolliert werden und wurde abgebrochen.', 'wp-dsgvo-form' ), 500 );
+		}
+		$state = $access_control->get_submission_access_state( $submission_id );
+		if ( null === $state || $state['deletion_pending'] || $state['is_restricted'] ) {
+			wp_die( esc_html__( 'Diese Einsendung wird gelöscht und kann nicht exportiert werden.', 'wp-dsgvo-form' ), 403 );
 		}
 
 		// Decrypt submission data.
@@ -588,9 +646,6 @@ class SubmissionViewPage {
 		// Build export data: only field labels + values, no internal metadata.
 		$fields      = Field::find_by_form_id( $form->id );
 		$export_data = $this->build_export_data( $decrypted, $fields, $submission, $form );
-
-		// SEC-AUDIT-01: Log export action.
-		$this->audit_logger->log( $current_user, 'export', $submission_id, $submission->form_id );
 
 		// Determine format.
 		$format = sanitize_text_field( wp_unslash( $_GET['format'] ?? 'json' ) ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended

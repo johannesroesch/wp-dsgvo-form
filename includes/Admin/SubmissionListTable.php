@@ -14,6 +14,7 @@ namespace WpDsgvoForm\Admin;
 
 use WpDsgvoForm\Api\SubmissionDeleter;
 use WpDsgvoForm\Audit\AuditLogger;
+use WpDsgvoForm\Audit\AuditException;
 use WpDsgvoForm\Auth\AccessControl;
 use WpDsgvoForm\Models\Form;
 use WpDsgvoForm\Models\Submission;
@@ -162,6 +163,10 @@ class SubmissionListTable extends \WP_List_Table {
 	 * @return string Checkbox HTML.
 	 */
 	protected function column_cb( $item ): string {
+		if ( $item->form_deletion_pending ) {
+			return '';
+		}
+
 		return sprintf(
 			'<input type="checkbox" name="submission_ids[]" value="%d" />',
 			$item->id
@@ -175,29 +180,38 @@ class SubmissionListTable extends \WP_List_Table {
 	 * @return string Column HTML.
 	 */
 	protected function column_id( $item ): string {
-		$view_url = admin_url(
-			sprintf(
-				'admin.php?page=%s-submissions&action=view&submission_id=%d',
-				AdminMenu::MENU_SLUG,
-				$item->id
-			)
-		);
+		$is_pending = $item->deletion_pending || $item->form_deletion_pending;
+		if ( $is_pending ) {
+			$title   = sprintf( '<strong>#%d</strong>', $item->id );
+			$actions = array();
+		} else {
+			$view_url = admin_url(
+				sprintf(
+					'admin.php?page=%s-submissions&action=view&submission_id=%d',
+					AdminMenu::MENU_SLUG,
+					$item->id
+				)
+			);
 
-		$title = sprintf(
-			'<strong><a href="%s">#%d</a></strong>',
-			esc_url( $view_url ),
-			$item->id
-		);
-
-		$actions = array(
-			'view' => sprintf(
-				'<a href="%s">%s</a>',
+			$title = sprintf(
+				'<strong><a href="%s">#%d</a></strong>',
 				esc_url( $view_url ),
-				esc_html__( 'Anzeigen', 'wp-dsgvo-form' )
-			),
-		);
+				$item->id
+			);
 
-		if ( current_user_can( 'dsgvo_form_delete_submissions' ) ) {
+			$actions = array(
+				'view' => sprintf(
+					'<a href="%s">%s</a>',
+					esc_url( $view_url ),
+					esc_html__( 'Anzeigen', 'wp-dsgvo-form' )
+				),
+			);
+		}
+
+		$can_retry = $item->deletion_pending
+			&& ! $item->form_deletion_pending
+			&& $this->access_control->can_retry_pending_deletion( get_current_user_id(), $item->id );
+		if ( current_user_can( 'dsgvo_form_delete_submissions' ) && ( ! $is_pending || $can_retry ) ) {
 			$delete_url = wp_nonce_url(
 				admin_url(
 					sprintf(
@@ -227,6 +241,10 @@ class SubmissionListTable extends \WP_List_Table {
 	 * @return string Column HTML.
 	 */
 	protected function column_form_title( $item ): string {
+		if ( $item->deletion_pending || $item->form_deletion_pending ) {
+			return '&mdash;';
+		}
+
 		$title = $this->form_title_map[ $item->form_id ] ?? null;
 
 		if ( null === $title ) {
@@ -248,7 +266,11 @@ class SubmissionListTable extends \WP_List_Table {
 	 */
 	protected function column_is_read( $item ): string {
 		$status = '';
-		if ( null !== $item->processed_by && null !== $item->processed_at ) {
+		if ( $item->deletion_pending || $item->form_deletion_pending ) {
+			$status = '<span class="dashicons dashicons-update" style="color:#826eb4;" title="'
+				. esc_attr__( 'Löschung ausstehend', 'wp-dsgvo-form' ) . '"></span> '
+				. '<strong>' . esc_html__( 'Löschung ausstehend', 'wp-dsgvo-form' ) . '</strong>';
+		} elseif ( null !== $item->processed_by && null !== $item->processed_at ) {
 			$status = '<span class="dashicons dashicons-yes-alt" style="color:#2271b1;" title="'
 				. esc_attr__( 'Bearbeitet', 'wp-dsgvo-form' ) . '"></span> '
 				. '<strong>' . esc_html__( 'Bearbeitet', 'wp-dsgvo-form' ) . '</strong>';
@@ -278,7 +300,7 @@ class SubmissionListTable extends \WP_List_Table {
 	 * @return string Column HTML.
 	 */
 	protected function column_submitted_at( $item ): string {
-		if ( empty( $item->submitted_at ) ) {
+		if ( $item->deletion_pending || $item->form_deletion_pending || empty( $item->submitted_at ) ) {
 			return '&mdash;';
 		}
 
@@ -297,7 +319,7 @@ class SubmissionListTable extends \WP_List_Table {
 	 * @return string Column HTML.
 	 */
 	protected function column_expires_at( $item ): string {
-		if ( empty( $item->expires_at ) ) {
+		if ( $item->deletion_pending || $item->form_deletion_pending || empty( $item->expires_at ) ) {
 			return '<em>' . esc_html__( 'Kein Ablauf', 'wp-dsgvo-form' ) . '</em>';
 		}
 
@@ -370,6 +392,7 @@ class SubmissionListTable extends \WP_List_Table {
 
 		$current_page = $this->get_pagenum();
 		$user_id      = get_current_user_id();
+		$include_pending = current_user_can( 'dsgvo_form_delete_submissions' );
 
 		if ( $this->filter_form_id > 0 ) {
 			// SEC-AUTH-DSGVO-03: Verify access to filtered form.
@@ -387,18 +410,22 @@ class SubmissionListTable extends \WP_List_Table {
 
 			$total_items = Submission::count_by_form_id(
 				$this->filter_form_id,
-				$this->filter_is_read
+				$this->filter_is_read,
+				false,
+				$include_pending
 			);
 
 			$this->items = Submission::find_by_form_id(
 				$this->filter_form_id,
 				$current_page,
 				self::PER_PAGE,
-				$this->filter_is_read
+				$this->filter_is_read,
+				false,
+				$include_pending
 			);
 		} else {
-			$this->items = $this->load_all_submissions( $current_page );
-			$total_items = $this->count_all_submissions();
+			$this->items = $this->load_all_submissions( $current_page, $include_pending );
+			$total_items = $this->count_all_submissions( $include_pending );
 		}
 
 		$this->set_pagination_args(
@@ -416,7 +443,7 @@ class SubmissionListTable extends \WP_List_Table {
 	 * @param int $page Current page number.
 	 * @return Submission[]
 	 */
-	private function load_all_submissions( int $page ): array {
+	private function load_all_submissions( int $page, bool $include_pending = false ): array {
 		$forms       = $this->get_accessible_forms();
 		$submissions = array();
 
@@ -425,7 +452,9 @@ class SubmissionListTable extends \WP_List_Table {
 				$form->id,
 				1,
 				self::PER_PAGE * 10,
-				$this->filter_is_read
+				$this->filter_is_read,
+				false,
+				$include_pending
 			);
 
 			$submissions = array_merge( $submissions, $form_subs );
@@ -450,12 +479,12 @@ class SubmissionListTable extends \WP_List_Table {
 	 *
 	 * @return int
 	 */
-	private function count_all_submissions(): int {
+	private function count_all_submissions( bool $include_pending = false ): int {
 		$forms = $this->get_accessible_forms();
 		$total = 0;
 
 		foreach ( $forms as $form ) {
-			$total += Submission::count_by_form_id( $form->id, $this->filter_is_read );
+			$total += Submission::count_by_form_id( $form->id, $this->filter_is_read, false, $include_pending );
 		}
 
 		return $total;
@@ -483,25 +512,111 @@ class SubmissionListTable extends \WP_List_Table {
 				continue;
 			}
 
+			if ( 'delete' === $action ) {
+				if ( current_user_can( 'dsgvo_form_delete_submissions' ) ) {
+					$this->process_bulk_delete( $id, $user_id );
+				}
+				continue;
+			}
+
 			// SEC-AUTH-14: IDOR check per submission.
 			if ( ! $this->access_control->can_view_submission( $user_id, $id ) ) {
 				continue;
 			}
 
 			if ( 'mark_read' === $action ) {
-				Submission::mark_as_read( $id );
-			} elseif ( 'delete' === $action && current_user_can( 'dsgvo_form_delete_submissions' ) ) {
-				// SEC-AUDIT-01: Log deletion BEFORE executing (data is gone after).
-				$submission = Submission::find( $id );
-
-				// LEGAL-F01 / SEC-DSGVO-13: Skip restricted submissions (Art. 18 DSGVO).
-				if ( null !== $submission && ! $submission->is_restricted ) {
-					$this->audit_logger->log( $user_id, 'delete', $id, $submission->form_id );
-
-					// SEC-FILE-09: Cascading deletion (files → DB) via SubmissionDeleter.
-					$this->deleter->delete( $id );
-				}
+				$this->process_bulk_mark_read( $id, $user_id );
 			}
+		}
+	}
+
+	/**
+	 * Processes one capability-authorized delete or pending-delete retry.
+	 *
+	 * @param int $submission_id Submission ID.
+	 * @param int $user_id       Current user ID.
+	 */
+	private function process_bulk_delete( int $submission_id, int $user_id ): void {
+		$state = $this->access_control->get_submission_access_state( $submission_id );
+		if ( null === $state || ( $state['is_restricted'] && ! $state['deletion_pending'] ) ) {
+			return;
+		}
+		if ( $state['deletion_pending'] && ! $this->access_control->can_retry_pending_deletion( $user_id, $submission_id ) ) {
+			return;
+		}
+
+		try {
+			$this->audit_logger->require_log(
+				$user_id,
+				$state['deletion_pending'] ? 'deletion_retry' : 'delete_intent',
+				$submission_id,
+				$state['form_id']
+			);
+		} catch ( AuditException $error ) {
+			add_settings_error(
+				'dsgvo_submission_messages',
+				'submission_audit_failed',
+				__( 'Eine Loeschung wurde wegen eines Audit-Fehlers abgebrochen.', 'wp-dsgvo-form' ),
+				'error'
+			);
+			return;
+		}
+
+		if ( ! $this->deleter->delete( $submission_id ) ) {
+			add_settings_error(
+				'dsgvo_submission_messages',
+				'submission_delete_failed',
+				__( 'Eine Einsendung konnte nicht geloescht werden.', 'wp-dsgvo-form' ),
+				'error'
+			);
+		}
+	}
+
+	/**
+	 * Marks one permitted, unrestricted submission as read after audit.
+	 *
+	 * @param int $submission_id Submission ID.
+	 * @param int $user_id       Current user ID.
+	 */
+	private function process_bulk_mark_read( int $submission_id, int $user_id ): void {
+		$state = $this->access_control->get_submission_access_state( $submission_id );
+		if ( null === $state || $state['is_restricted'] || $state['deletion_pending'] ) {
+			return;
+		}
+
+		try {
+			$this->audit_logger->require_log( $user_id, 'view', $submission_id, $state['form_id'] );
+		} catch ( AuditException $error ) {
+			add_settings_error(
+				'dsgvo_submission_messages',
+				'submission_audit_failed',
+				__( 'Eine Einsendung wurde wegen eines Audit-Fehlers nicht als gelesen markiert.', 'wp-dsgvo-form' ),
+				'error'
+			);
+			return;
+		}
+
+		global $wpdb;
+		$submissions_table = $wpdb->prefix . 'dsgvo_submissions';
+		$forms_table       = $wpdb->prefix . 'dsgvo_forms';
+		$updated           = $wpdb->query(
+			$wpdb->prepare(
+				"UPDATE `{$submissions_table}` AS s INNER JOIN `{$forms_table}` AS f ON f.id = s.form_id SET s.is_read = %d WHERE s.id = %d AND s.is_restricted = %d AND s.deletion_pending = %d AND f.deletion_pending = %d",
+				1,
+				$submission_id,
+				0,
+				0,
+				0
+			)
+		);
+
+		if ( false === $updated ) {
+			add_settings_error(
+				'dsgvo_submission_messages',
+				'submission_mark_read_failed',
+				__( 'Eine Einsendung konnte nicht als gelesen markiert werden.', 'wp-dsgvo-form' ),
+				'error'
+			);
 		}
 	}
 

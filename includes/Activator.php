@@ -46,6 +46,8 @@ class Activator {
 	public static function maybe_upgrade(): void {
 		// Process-marker schema is migrated independently of the plugin version.
 		self::maybe_migrate_submission_processing_schema();
+		self::maybe_migrate_deletion_schema();
+		self::maybe_migrate_crypto_mac_schema();
 
 		$stored_version = get_option( 'wpdsgvo_db_version', '0' );
 
@@ -87,6 +89,131 @@ class Activator {
 		}
 
 		self::migrate_processing_columns( $table );
+	}
+
+	/**
+	 * Adds deletion and crypto-version markers to existing installations.
+	 *
+	 * The migration is idempotent, independent of the plugin version, and sets
+	 * its guard only after all affected tables and columns have been verified.
+	 *
+	 * @return void
+	 */
+	public static function maybe_migrate_deletion_schema(): void {
+		if ( '1' === get_option( 'wpdsgvo_deletion_schema_version', '0' ) ) {
+			return;
+		}
+
+		global $wpdb;
+		$columns_by_table = array(
+			$wpdb->prefix . 'dsgvo_forms'            => array(
+				'deletion_pending' => 'tinyint(1) NOT NULL DEFAULT 0',
+				'crypto_version'   => 'tinyint(1) unsigned NOT NULL DEFAULT 0',
+			),
+			$wpdb->prefix . 'dsgvo_submissions'      => array(
+				'deletion_pending' => 'tinyint(1) NOT NULL DEFAULT 0',
+				'crypto_version'   => 'tinyint(1) unsigned NOT NULL DEFAULT 0',
+			),
+			$wpdb->prefix . 'dsgvo_submission_files' => array(
+				'crypto_version' => 'tinyint(1) unsigned NOT NULL DEFAULT 0',
+			),
+		);
+
+		foreach ( $columns_by_table as $table => $additions ) {
+			if ( ! self::submission_table_exists( $table ) ) {
+				return;
+			}
+
+			$columns = $wpdb->get_results( "SHOW COLUMNS FROM `{$table}`", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Trusted table name from the WordPress prefix.
+			if ( ! is_array( $columns ) ) {
+				return;
+			}
+
+			$existing = array_column( $columns, 'Field' );
+			foreach ( $additions as $column => $definition ) {
+				if ( in_array( $column, $existing, true ) ) {
+					continue;
+				}
+
+				if ( false === $wpdb->query( "ALTER TABLE `{$table}` ADD COLUMN `{$column}` {$definition}" ) ) { // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table, column, and definition are constants/derived from a trusted local map.
+					return;
+				}
+			}
+		}
+
+		foreach ( $columns_by_table as $table => $additions ) {
+			$columns = $wpdb->get_results( "SHOW COLUMNS FROM `{$table}`", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Trusted table name from the WordPress prefix.
+			if ( ! is_array( $columns ) ) {
+				return;
+			}
+
+			$existing = array_column( $columns, 'Field' );
+			if ( array_diff( array_keys( $additions ), $existing ) ) {
+				return;
+			}
+		}
+
+		update_option( 'wpdsgvo_deletion_schema_version', '1' );
+	}
+
+	/**
+	 * Adds nullable crypto-authentication metadata without changing legacy data.
+	 *
+	 * Existing V0 rows remain unsigned (NULL) until the explicit signing
+	 * migration is implemented by the crypto owner. This method only changes schema.
+	 *
+	 * @return void
+	 */
+	public static function maybe_migrate_crypto_mac_schema(): void {
+		if ( '1' === get_option( 'wpdsgvo_crypto_mac_schema_version', '0' ) ) {
+			return;
+		}
+
+		global $wpdb;
+		$columns_by_table = array(
+			$wpdb->prefix . 'dsgvo_forms'            => array( 'crypto_mac' => 'char(64) DEFAULT NULL' ),
+			$wpdb->prefix . 'dsgvo_submissions'      => array( 'crypto_mac' => 'char(64) DEFAULT NULL' ),
+			$wpdb->prefix . 'dsgvo_submission_files' => array(
+				'crypto_mac'         => 'char(64) DEFAULT NULL',
+				'crypto_cipher_hash' => 'char(64) DEFAULT NULL',
+			),
+		);
+
+		foreach ( $columns_by_table as $table => $additions ) {
+			if ( ! self::submission_table_exists( $table ) ) {
+				return;
+			}
+
+			$columns = $wpdb->get_results( "SHOW COLUMNS FROM `{$table}`", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Trusted table name from the WordPress prefix.
+			if ( ! is_array( $columns ) ) {
+				return;
+			}
+
+			$existing = array_column( $columns, 'Field' );
+			foreach ( $additions as $column => $definition ) {
+				if ( in_array( $column, $existing, true ) ) {
+					continue;
+				}
+
+				if ( false === $wpdb->query( "ALTER TABLE `{$table}` ADD COLUMN `{$column}` {$definition}" ) ) { // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Trusted table and column definitions from a hardcoded local map.
+					return;
+				}
+			}
+		}
+
+		foreach ( $columns_by_table as $table => $additions ) {
+			$columns = $wpdb->get_results( "SHOW COLUMNS FROM `{$table}`", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Trusted table name from the WordPress prefix.
+			if ( ! is_array( $columns ) ) {
+				return;
+			}
+
+			$existing = array_column( $columns, 'Field' );
+			if ( array_diff( array_keys( $additions ), $existing ) ) {
+				return;
+			}
+		}
+
+		update_option( 'wpdsgvo_crypto_mac_schema_version', '1' );
 	}
 
 	/**
@@ -324,6 +451,9 @@ class Activator {
 				purpose text,
 				consent_text text,
 				consent_version int unsigned NOT NULL DEFAULT 1,
+				deletion_pending tinyint(1) NOT NULL DEFAULT 0,
+				crypto_version tinyint(1) unsigned NOT NULL DEFAULT 0,
+				crypto_mac char(64) DEFAULT NULL,
 				encrypted_dek text NOT NULL,
 				dek_iv varchar(48) NOT NULL,
 				created_at datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -368,6 +498,9 @@ class Activator {
 				email_lookup_hash varchar(64) DEFAULT NULL,
 				is_read tinyint(1) NOT NULL DEFAULT 0,
 				is_restricted tinyint(1) NOT NULL DEFAULT 0,
+				deletion_pending tinyint(1) NOT NULL DEFAULT 0,
+				crypto_version tinyint(1) unsigned NOT NULL DEFAULT 0,
+				crypto_mac char(64) DEFAULT NULL,
 				processed_by bigint(20) unsigned NULL DEFAULT NULL,
 				processed_at datetime NULL DEFAULT NULL,
 				consent_timestamp datetime DEFAULT NULL,
@@ -396,6 +529,9 @@ class Activator {
 				mime_type varchar(100) NOT NULL,
 				file_size bigint unsigned NOT NULL,
 				encrypted_key text NOT NULL,
+				crypto_version tinyint(1) unsigned NOT NULL DEFAULT 0,
+				crypto_mac char(64) DEFAULT NULL,
+				crypto_cipher_hash char(64) DEFAULT NULL,
 				created_at datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
 				PRIMARY KEY  (id),
 				KEY submission_id (submission_id)

@@ -196,6 +196,12 @@ class FormListTable extends \WP_List_Table {
 	 * @return string Column HTML.
 	 */
 	protected function column_is_active( $item ): string {
+		if ( $item->deletion_pending ) {
+			return '<span class="dashicons dashicons-update" title="'
+				. esc_attr__( 'Loeschung vorgemerkt', 'wp-dsgvo-form' ) . '"></span> '
+				. esc_html__( 'Loeschung vorgemerkt', 'wp-dsgvo-form' );
+		}
+
 		if ( $item->is_active ) {
 			return '<span class="dashicons dashicons-yes-alt" style="color:#46b450;" title="'
 				. esc_attr__( 'Aktiv', 'wp-dsgvo-form' ) . '"></span> '
@@ -387,12 +393,13 @@ class FormListTable extends \WP_List_Table {
 		$placeholders = implode( ',', array_fill( 0, count( $form_ids ), '%d' ) );
 		$fields_table = Field::get_table_name();
 		$subs_table   = Submission::get_table_name();
+		$forms_table  = Form::get_table_name();
 
 		// Batch: field counts per form.
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name from get_table_name() (trusted); IN() placeholders generated per ID count.
 		$field_rows = $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT form_id, COUNT(*) AS cnt FROM `{$fields_table}` WHERE form_id IN ({$placeholders}) GROUP BY form_id",
+				"SELECT form_id, COUNT(*) AS cnt FROM `{$fields_table}` WHERE form_id IN ({$placeholders}) GROUP BY form_id", // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- $placeholders contains one %d for every integer form ID.
 				...$form_ids
 			)
 		);
@@ -405,7 +412,7 @@ class FormListTable extends \WP_List_Table {
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name from get_table_name() (trusted); IN() placeholders generated per ID count.
 		$total_rows = $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT form_id, COUNT(*) AS cnt FROM `{$subs_table}` WHERE form_id IN ({$placeholders}) GROUP BY form_id",
+				"SELECT s.form_id, COUNT(*) AS cnt FROM `{$subs_table}` s INNER JOIN `{$forms_table}` f ON f.id = s.form_id WHERE s.form_id IN ({$placeholders}) AND s.deletion_pending = 0 AND f.deletion_pending = 0 GROUP BY s.form_id", // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- $placeholders contains one %d for every integer form ID.
 				...$form_ids
 			)
 		);
@@ -418,7 +425,7 @@ class FormListTable extends \WP_List_Table {
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table name from get_table_name() (trusted); IN() placeholders generated per ID count.
 		$unread_rows = $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT form_id, COUNT(*) AS cnt FROM `{$subs_table}` WHERE form_id IN ({$placeholders}) AND is_read = 0 GROUP BY form_id",
+				"SELECT s.form_id, COUNT(*) AS cnt FROM `{$subs_table}` s INNER JOIN `{$forms_table}` f ON f.id = s.form_id WHERE s.form_id IN ({$placeholders}) AND s.deletion_pending = 0 AND f.deletion_pending = 0 AND s.is_read = 0 GROUP BY s.form_id", // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- $placeholders contains one %d for every integer form ID.
 				...$form_ids
 			)
 		);
@@ -445,13 +452,72 @@ class FormListTable extends \WP_List_Table {
 			return;
 		}
 
-		$form_ids = array_map( 'absint', $_POST['form_ids'] ?? array() ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+		$raw_form_ids = isset( $_POST['form_ids'] ) && is_array( $_POST['form_ids'] ) // phpcs:ignore WordPress.Security.NonceVerification.Missing
+			? wp_unslash( $_POST['form_ids'] ) // phpcs:ignore WordPress.Security.NonceVerification.Missing
+			: array();
+		$form_ids     = array_values( array_unique( array_filter( array_map( 'absint', $raw_form_ids ) ) ) );
+		if ( empty( $form_ids ) ) {
+			return;
+		}
 
+		$deleted_count = 0;
+		$failed_count  = 0;
+		$pending_count = 0;
 		foreach ( $form_ids as $form_id ) {
-			if ( $form_id > 0 ) {
-				Form::delete( $form_id );
+			if ( Form::delete( $form_id ) ) {
+				++$deleted_count;
+				continue;
+			}
+
+			++$failed_count;
+			if ( $this->is_form_deletion_pending( $form_id ) ) {
+				++$pending_count;
 			}
 		}
+
+		if ( 0 === $failed_count ) {
+			add_settings_error(
+				'dsgvo_form_messages',
+				'bulk_forms_deleted',
+				sprintf(
+					/* translators: %d: number of forms deleted */
+					_n( '%d Formular wurde geloescht.', '%d Formulare wurden geloescht.', $deleted_count, 'wp-dsgvo-form' ),
+					$deleted_count
+				),
+				'success'
+			);
+			return;
+		}
+
+		add_settings_error(
+			'dsgvo_form_messages',
+			'bulk_forms_delete_partial',
+			sprintf(
+				/* translators: 1: deleted count, 2: selected count, 3: failed count, 4: pending retry count */
+				__( '%1$d von %2$d Formularen wurden geloescht. %3$d Loeschungen sind fehlgeschlagen; %4$d Formulare sind zur Wiederholung vorgemerkt. Gesperrte Formulare sowie Audit-, Datei- oder Datenbankfehler wurden nicht als geloescht gezaehlt.', 'wp-dsgvo-form' ),
+				$deleted_count,
+				count( $form_ids ),
+				$failed_count,
+				$pending_count
+			),
+			'error'
+		);
+	}
+
+	/**
+	 * Checks the pending marker without trusting cached form state.
+	 *
+	 * @param int $form_id Form ID.
+	 * @return bool True only for a confirmed pending form.
+	 */
+	private function is_form_deletion_pending( int $form_id ): bool {
+		global $wpdb;
+		$table   = Form::get_table_name();
+		$pending = $wpdb->get_var(
+			$wpdb->prepare( "SELECT deletion_pending FROM `{$table}` WHERE id = %d", $form_id )
+		);
+
+		return '1' === (string) $pending;
 	}
 
 	/**

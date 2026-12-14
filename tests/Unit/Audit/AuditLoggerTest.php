@@ -79,9 +79,33 @@ class AuditLoggerTest extends TestCase {
 	 */
 	public function test_log_accepts_all_valid_actions(): void {
 		$this->assertSame(
-			array( 'view', 'export', 'delete', 'restrict', 'privacy_notice_acknowledged', 'kek_rotation', 'kek_rotation_rehash', 'capability_granted', 'capability_revoked', 'processed' ),
+			array( 'view', 'view_restricted', 'data_subject_search', 'export', 'delete', 'delete_intent', 'deletion_retry', 'privacy_export', 'privacy_erase', 'restrict', 'privacy_notice_acknowledged', 'kek_rotation', 'kek_rotation_rehash', 'crypto_header_migration', 'capability_granted', 'capability_revoked', 'processed' ),
 			AuditLogger::ALLOWED_ACTIONS
 		);
+	}
+
+	/**
+	 * @test
+	 * Crypto-header migration is allowlisted as the exact dedicated audit action.
+	 */
+	public function test_log_inserts_crypto_header_migration_action(): void {
+		$wpdb        = $this->mock_wpdb();
+		$ip_resolver = Mockery::mock( \WpDsgvoForm\Security\IpResolver::class );
+		$ip_resolver->shouldReceive( 'resolve' )->once()->andReturn( null );
+		Functions\when( 'current_time' )->justReturn( '2026-12-14 12:00:00' );
+		$wpdb->shouldReceive( 'insert' )
+			->once()
+			->with(
+				'wp_dsgvo_audit_log',
+				Mockery::on(
+					static fn ( array $data ): bool => 'crypto_header_migration' === $data['action']
+						&& 7 === $data['user_id']
+				),
+				Mockery::type( 'array' )
+			)
+			->andReturn( 1 );
+
+		$this->assertTrue( ( new AuditLogger( $ip_resolver ) )->log( 7, 'crypto_header_migration' ) );
 	}
 
 	/**
@@ -127,6 +151,68 @@ class AuditLoggerTest extends TestCase {
 		$this->mock_wpdb();
 
 		$this->assertFalse( ( new AuditLogger() )->log_without_ip( 17, 'invalid', 42, 7, '2026-12-11 09:30:00' ) );
+	}
+
+	/**
+	 * @test
+	 * Internal lifecycle events use actor 0 and never attach a client IP.
+	 */
+	public function test_log_system_uses_reserved_actor_and_is_ip_free(): void {
+		$wpdb = $this->mock_wpdb();
+		$ip_resolver = \Mockery::mock( \WpDsgvoForm\Security\IpResolver::class );
+		$ip_resolver->shouldNotReceive( 'resolve' );
+		$wpdb->shouldReceive( 'insert' )
+			->once()
+			->with(
+				'wp_dsgvo_audit_log',
+				Mockery::on(
+					static function ( array $data ): bool {
+						return 0 === $data['user_id']
+							&& 'privacy_export' === $data['action']
+							&& 42 === $data['submission_id']
+							&& 7 === $data['form_id']
+							&& null === $data['ip_address']
+							&& ! isset( $data['actor_id'] );
+					}
+				),
+				Mockery::type( 'array' )
+			)
+			->andReturn( 1 );
+		Functions\when( 'current_time' )->justReturn( '2026-12-14 12:00:00' );
+		Functions\when( 'wp_json_encode' )->alias( 'json_encode' );
+
+		$logger = new AuditLogger( $ip_resolver );
+		$this->assertTrue( $logger->log_system( 'privacy_export', 7, 42, array( 'source' => 'unit-test' ) ) );
+	}
+
+	/**
+	 * @test
+	 * System logging accepts only allowlisted actions and cannot forge a nonzero actor.
+	 */
+	public function test_log_system_rejects_non_allowlisted_action_without_insert(): void {
+		$wpdb = $this->mock_wpdb();
+		$wpdb->shouldNotReceive( 'insert' );
+		$this->assertFalse( ( new AuditLogger() )->log_system( 'administrator', 7, 42 ) );
+	}
+
+	/**
+	 * @test
+	 * A failed audit insert rolls back restriction changes before any update/commit.
+	 */
+	public function test_restriction_transition_rolls_back_when_audit_insert_fails(): void {
+		$wpdb = $this->mock_wpdb();
+		$wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
+		$wpdb->shouldReceive( 'get_var' )->times( 3 )->andReturn( 'InnoDB', 'InnoDB', 'InnoDB' );
+		$wpdb->shouldReceive( 'get_row' )->once()->andReturn(
+			array( 'form_id' => '7', 'is_restricted' => '0', 'deletion_pending' => '0', 'form_deletion_pending' => '0' )
+		);
+		$wpdb->shouldReceive( 'query' )->once()->with( 'START TRANSACTION' )->andReturn( 1 );
+		$wpdb->shouldReceive( 'query' )->once()->with( 'ROLLBACK' )->andReturn( 1 );
+		$wpdb->shouldNotReceive( 'update' );
+		$wpdb->shouldReceive( 'insert' )->once()->andReturn( false );
+		Functions\when( 'current_time' )->justReturn( '2026-12-14 12:00:00' );
+
+		$this->assertFalse( ( new AuditLogger() )->set_submission_restricted( 5, 42, true ) );
 	}
 
 	/**
