@@ -13,6 +13,8 @@ use WpDsgvoForm\Plugin;
 use WpDsgvoForm\Tests\TestCase;
 use Brain\Monkey\Functions;
 use Brain\Monkey\Actions;
+use PHPUnit\Framework\Attributes\PreserveGlobalState;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 
 if ( ! defined( 'HOUR_IN_SECS' ) ) {
 	define( 'HOUR_IN_SECS', 3600 );
@@ -36,6 +38,23 @@ class PluginTest extends TestCase {
 	}
 
 	/**
+	 * Isolate the WP-CLI constant and static API used by Plugin::init().
+	 */
+	private function expect_cli_command_registration(): void {
+		if ( ! defined( 'DSGVO_FORM_ENCRYPTION_KEY' ) ) {
+			define( 'DSGVO_FORM_ENCRYPTION_KEY', base64_encode( str_repeat( "\x01", 32 ) ) );
+		}
+		if ( ! defined( 'WP_CLI' ) ) {
+			define( 'WP_CLI', true );
+		}
+
+		$wp_cli = \Mockery::mock( 'alias:WP_CLI' );
+		$wp_cli->shouldReceive( 'add_command' )
+			->once()
+			->with( 'dsgvo-form rotate-kek', \WpDsgvoForm\Cli\KekRotateCommand::class );
+	}
+
+	/**
 	 * @test
 	 */
 	public function test_instance_returns_singleton(): void {
@@ -55,6 +74,8 @@ class PluginTest extends TestCase {
 	/**
 	 * @test
 	 */
+	#[RunInSeparateProcess]
+	#[PreserveGlobalState(false)]
 	public function test_init_registers_hooks_when_key_is_defined(): void {
 		// Simulate DSGVO_FORM_ENCRYPTION_KEY being defined and non-empty.
 		if ( ! defined( 'DSGVO_FORM_ENCRYPTION_KEY' ) ) {
@@ -72,6 +93,7 @@ class PluginTest extends TestCase {
 		Actions\expectAdded( 'init' )->times( 6 );
 		Actions\expectAdded( 'rest_api_init' )->once();
 		Actions\expectAdded( 'dsgvo_form_cleanup' )->once();
+		$this->expect_cli_command_registration();
 
 		Plugin::instance()->init();
 	}
@@ -79,16 +101,17 @@ class PluginTest extends TestCase {
 	/**
 	 * @test
 	 */
+	#[RunInSeparateProcess]
+	#[PreserveGlobalState(false)]
 	public function test_init_shows_admin_notice_when_key_is_missing(): void {
-		// DSGVO_FORM_ENCRYPTION_KEY is already defined from previous test,
-		// so we test the branch where it IS defined but init still works.
-		// For the missing key scenario, we test render_missing_key_notice directly.
+		// Keep this init test on the configured-key path; notice rendering is tested directly below.
 		Functions\stubs(
 			array(
 				'is_admin'              => false,
 				'load_plugin_textdomain' => true,
 			)
 		);
+		$this->expect_cli_command_registration();
 
 		Plugin::instance()->init();
 
@@ -147,6 +170,8 @@ class PluginTest extends TestCase {
 	/**
 	 * @test
 	 */
+	#[RunInSeparateProcess]
+	#[PreserveGlobalState(false)]
 	public function test_init_registers_admin_hooks_when_is_admin(): void {
 		Functions\stubs(
 			array(
@@ -159,6 +184,7 @@ class PluginTest extends TestCase {
 		Actions\expectAdded( 'init' )->times( 6 );
 		Actions\expectAdded( 'rest_api_init' )->once();
 		Actions\expectAdded( 'dsgvo_form_cleanup' )->once();
+		$this->expect_cli_command_registration();
 
 		Plugin::instance()->init();
 	}

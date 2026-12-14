@@ -47,6 +47,18 @@ class KekRotationTest extends TestCase {
 	private bool $audit_insert_succeeds = true;
 	private string $maintenance_lock_result = '1';
 	private int $form_dek_decrypt_calls = 0;
+	private bool $override_lookup_count = false;
+	private mixed $lookup_count_override = null;
+	private ?string $fail_results_for = null;
+	private ?string $empty_results_for = null;
+	private ?array $fail_update_for = null;
+	private string $rotation_table_engine = 'InnoDB';
+	private bool $fail_transaction_commit = false;
+	private bool $fail_transaction_rollback = false;
+	private bool $fail_transaction_start = false;
+	private bool $fail_guard_update = false;
+	private bool $override_locked_guard_row = false;
+	private mixed $locked_guard_row_override = null;
 
 	protected function setUp(): void {
 		parent::setUp();
@@ -103,7 +115,10 @@ class KekRotationTest extends TestCase {
 		$this->wpdb->shouldReceive( 'get_row' )->byDefault()->andReturnUsing(
 			function ( string $query ) {
 				if ( str_contains( $query, 'SHOW TABLE STATUS' ) ) {
-					return array( 'Engine' => 'InnoDB' );
+					return array( 'Engine' => $this->rotation_table_engine );
+				}
+				if ( str_contains( $query, 'option_value' ) && $this->override_locked_guard_row ) {
+					return $this->locked_guard_row_override;
 				}
 				if ( str_contains( $query, 'option_value' ) && false !== $this->migration_guard ) {
 					return array( 'option_value' => maybe_serialize( $this->migration_guard ) );
@@ -112,8 +127,14 @@ class KekRotationTest extends TestCase {
 			}
 		);
 		$this->wpdb->shouldReceive( 'get_results' )->byDefault()->andReturnUsing(
-			function ( string $query ): array {
+			function ( string $query ) {
 				$this->database_events[] = 'READ: ' . $query;
+				if ( null !== $this->fail_results_for && str_contains( $query, $this->fail_results_for ) ) {
+					return false;
+				}
+				if ( null !== $this->empty_results_for && str_contains( $query, $this->empty_results_for ) ) {
+					return array();
+				}
 				if ( str_contains( $query, 'dsgvo_forms' ) ) {
 					return $this->form_rows;
 				}
@@ -134,7 +155,7 @@ class KekRotationTest extends TestCase {
 			}
 		);
 		$this->wpdb->shouldReceive( 'get_var' )->byDefault()->andReturnUsing(
-			function ( string $query ): string {
+			function ( string $query ) {
 				$this->database_events[] = $query;
 				if ( str_contains( $query, 'GET_LOCK' ) ) {
 					return $this->maintenance_lock_result;
@@ -143,6 +164,9 @@ class KekRotationTest extends TestCase {
 					return '1';
 				}
 				if ( str_contains( $query, 'COUNT(*)' ) && str_contains( $query, 'dsgvo_submissions' ) ) {
+					if ( $this->override_lookup_count ) {
+						return $this->lookup_count_override;
+					}
 					return (string) count( array_filter( $this->submission_rows, static fn ( array $row ): bool => null !== ( $row['email_lookup_hash'] ?? null ) && '' !== ( $row['email_lookup_hash'] ?? '' ) ) );
 				}
 				return '0';
@@ -152,11 +176,20 @@ class KekRotationTest extends TestCase {
 			function ( string $query ): bool {
 				$this->database_events[] = $query;
 				if ( 'START TRANSACTION' === $query ) {
+					if ( $this->fail_transaction_start ) {
+						return false;
+					}
 					$this->database_snapshot = unserialize( serialize( array( $this->form_rows, $this->submission_rows, $this->file_rows, $this->migration_guard ) ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize
 				} elseif ( 'ROLLBACK' === $query && ! empty( $this->database_snapshot ) ) {
+					if ( $this->fail_transaction_rollback ) {
+						return false;
+					}
 					[ $this->form_rows, $this->submission_rows, $this->file_rows, $this->migration_guard ] = $this->database_snapshot;
 					$this->database_snapshot = array();
 				} elseif ( 'COMMIT' === $query ) {
+					if ( $this->fail_transaction_commit ) {
+						return false;
+					}
 					$this->database_snapshot = array();
 				}
 				return true;
@@ -165,7 +198,15 @@ class KekRotationTest extends TestCase {
 		$this->wpdb->shouldReceive( 'update' )->byDefault()->andReturnUsing(
 			function ( string $table, array $data, array $where ): int|false {
 				$this->updates[] = array( $table, $data, $where );
+				if ( null !== $this->fail_update_for && str_contains( $table, $this->fail_update_for['table'] ) && (int) ( $where['id'] ?? 0 ) === $this->fail_update_for['id'] ) {
+					$this->wpdb->last_error = 'simulated row update failure';
+					return false;
+				}
 				if ( str_contains( $table, 'options' ) ) {
+					if ( $this->fail_guard_update ) {
+						$this->wpdb->last_error = 'simulated migration guard update failure';
+						return false;
+					}
 					$this->migration_guard = maybe_unserialize( $data['option_value'] ?? '' );
 					return 1;
 				}
@@ -281,9 +322,13 @@ class KekRotationTest extends TestCase {
 	 *
 	 * @return array<string, int|string|null>
 	 */
-	private function make_submission_row( Form $form, int $submission_id, int $version, string $old_kek, string $email ): array {
+	private function make_submission_row( Form $form, int $submission_id, int $version, string $old_kek, string $email, bool $include_email = true ): array {
 		$dek = $this->fixture_deks[ $form->id ];
-		$json = json_encode( array( 'name' => 'Rotation Fixture', 'email' => $email ), JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR );
+		$data = array( 'name' => 'Rotation Fixture' );
+		if ( $include_email ) {
+			$data['email'] = $email;
+		}
+		$json = json_encode( $data, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR );
 		$iv = random_bytes( 12 );
 		$tag = '';
 		$ciphertext = openssl_encrypt(
@@ -323,6 +368,35 @@ class KekRotationTest extends TestCase {
 			'crypto_version' => $version,
 			'crypto_mac' => $mac,
 		);
+	}
+
+	/** Creates a valid new-key MAC paired with a stale lookup HMAC that requires rehash. */
+	private function make_stale_lookup_row( Form $form, int $submission_id, string $new_kek, string $old_kek, string $email, bool $include_email = true ): array {
+		$row = $this->make_submission_row( $form, $submission_id, CryptoContext::AAD_VERSION, $new_kek, $email, $include_email );
+		$old_lookup_key = $this->fixture_key_manager->derive_hmac_key_from_kek( $old_kek );
+		$row['email_lookup_hash'] = $this->fixture_key_manager->calculate_lookup_hash_with_key( $old_lookup_key, $email );
+		$row['crypto_mac'] = ( new CryptoAuthenticator( $this->fixture_key_manager ) )->submission_mac_with_kek(
+			$new_kek,
+			$form->id,
+			$submission_id,
+			CryptoContext::AAD_VERSION,
+			$row['encrypted_data'],
+			$row['iv'],
+			$row['auth_tag'],
+			$row['email_lookup_hash']
+		);
+		return $row;
+	}
+
+	/** @return array{new_kek: string, old_kek: string, form: Form, row: array<string, mixed>} */
+	private function prepare_rehash_candidate( bool $include_email = true ): array {
+		$new_kek = random_bytes( 32 );
+		$old_kek = random_bytes( 32 );
+		$form = $this->make_form( 1, 'Focused rehash fixture', $new_kek, CryptoContext::AAD_VERSION );
+		$this->form_rows = array( $this->make_form_row( $form ) );
+		$row = $this->make_stale_lookup_row( $form, 11, $new_kek, $old_kek, 'focused@example.test', $include_email );
+		$this->submission_rows = array( $row );
+		return array( 'new_kek' => $new_kek, 'old_kek' => $old_kek, 'form' => $form, 'row' => $row );
 	}
 
 	/**
@@ -579,6 +653,115 @@ class KekRotationTest extends TestCase {
 		$this->assertStringContainsString( 'authentication failed', strtolower( $result['errors'][0] ) );
 	}
 
+	public function test_dry_run_authenticates_submission_and_file_headers_without_writes(): void {
+		$old_kek = random_bytes( 32 );
+		$new_kek = random_bytes( 32 );
+		$this->key_manager->shouldReceive( 'get_kek' )->andReturn( $old_kek );
+		$form = $this->make_form( 1, 'Dry-run data form', $old_kek, CryptoContext::AAD_VERSION );
+		$this->form_rows = array( $this->make_form_row( $form ) );
+		$this->submission_rows = array(
+			$this->make_submission_row( $form, 11, CryptoContext::AAD_VERSION, $old_kek, 'dry-run@example.test' ),
+		);
+		$this->file_rows = array(
+			$this->make_file_row( 21, $form, 11, 7, CryptoContext::AAD_VERSION, $old_kek ),
+		);
+		$before = $this->snapshot_rotatable_rows();
+
+		$result = $this->rotation->rotate( base64_encode( $new_kek ), true );
+
+		$this->assertTrue( $result['success'], implode( ' | ', $result['errors'] ) );
+		$this->assertSame( 'dry_run', $result['state'] );
+		$this->assertSame( 1, $result['forms_rotated'] );
+		$this->assertSame( array(), $this->updates );
+		$this->assertSame( array(), array_values( array_filter( $this->database_events, static fn ( string $event ): bool => in_array( $event, array( 'START TRANSACTION', 'COMMIT', 'ROLLBACK' ), true ) ) ) );
+		$this->assertSame( $before, $this->snapshot_rotatable_rows() );
+	}
+
+	public function test_dry_run_v0_headers_require_signed_guard_for_forms_submissions_and_files(): void {
+		$old_kek = random_bytes( 32 );
+		$new_kek = random_bytes( 32 );
+		$this->key_manager->shouldReceive( 'get_kek' )->andReturn( $old_kek );
+		$form = $this->make_form( 1, 'Guarded dry-run form', $old_kek, CryptoContext::LEGACY_VERSION );
+		$this->form_rows = array( $this->make_form_row( $form ) );
+		$this->submission_rows = array(
+			$this->make_submission_row( $form, 11, CryptoContext::LEGACY_VERSION, $old_kek, 'legacy-dry-run@example.test' ),
+		);
+		$this->file_rows = array(
+			$this->make_file_row( 21, $form, 11, 7, CryptoContext::LEGACY_VERSION, $old_kek ),
+		);
+		$this->migration_guard = ( new CryptoAuthenticator( $this->fixture_key_manager ) )->create_migration_guard_with_kek(
+			$old_kek, hash( 'sha256', 'dry-run trusted legacy baseline' ), 1, 1, 1, '2026-12-14T00:00:00Z'
+		);
+
+		$result = $this->rotation->rotate( base64_encode( $new_kek ), true );
+
+		$this->assertTrue( $result['success'], implode( ' | ', $result['errors'] ) );
+		$this->assertSame( 1, $result['forms_rotated'] );
+		$this->assertSame( array(), $this->updates );
+		$this->assertSame( 'dry_run', $result['state'] );
+	}
+
+	public function test_dry_run_v0_form_without_signed_guard_fails_without_writes(): void {
+		$old_kek = random_bytes( 32 );
+		$this->key_manager->shouldReceive( 'get_kek' )->andReturn( $old_kek );
+		$form = $this->make_form( 1, 'Unguarded dry-run legacy form', $old_kek, CryptoContext::LEGACY_VERSION );
+		$this->form_rows = array( $this->make_form_row( $form ) );
+		$before = $this->snapshot_rotatable_rows();
+
+		$result = $this->rotation->rotate( $this->generate_kek(), true );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertSame( 'dry_run', $result['state'] );
+		$this->assertStringContainsString( 'migration guard is required', strtolower( implode( ' ', $result['errors'] ) ) );
+		$this->assertSame( array(), $this->updates );
+		$this->assertSame( $before, $this->snapshot_rotatable_rows() );
+	}
+
+	public function test_dry_run_tampered_submission_mac_fails_without_writes(): void {
+		$old_kek = random_bytes( 32 );
+		$this->key_manager->shouldReceive( 'get_kek' )->andReturn( $old_kek );
+		$form = $this->make_form( 1, 'Dry-run tamper form', $old_kek, CryptoContext::AAD_VERSION );
+		$this->form_rows = array( $this->make_form_row( $form ) );
+		$submission = $this->make_submission_row( $form, 11, CryptoContext::AAD_VERSION, $old_kek, 'tampered@example.test' );
+		$submission['crypto_mac'] = str_repeat( '0', 64 );
+		$this->submission_rows = array( $submission );
+		$before = $this->snapshot_rotatable_rows();
+
+		$result = $this->rotation->rotate( $this->generate_kek(), true );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertNotEmpty( $result['errors'] );
+		$this->assertStringContainsString( 'authentication failed', strtolower( implode( ' ', $result['errors'] ) ) );
+		$this->assertSame( array(), $this->updates );
+		$this->assertSame( $before, $this->snapshot_rotatable_rows() );
+	}
+
+	public static function dry_run_header_load_failures(): array {
+		return array(
+			'submission header load' => array( 'dsgvo_submissions', 'Could not load submission headers for KEK rotation dry-run.' ),
+			'file header load' => array( 'dsgvo_submission_files', 'Could not load file headers for KEK rotation dry-run.' ),
+		);
+	}
+
+	#[\PHPUnit\Framework\Attributes\DataProvider( 'dry_run_header_load_failures' )]
+	public function test_dry_run_reports_submission_and_file_load_failures_without_mutation( string $query_fragment, string $expected_error ): void {
+		$old_kek = random_bytes( 32 );
+		$new_kek = random_bytes( 32 );
+		$this->key_manager->shouldReceive( 'get_kek' )->andReturn( $old_kek );
+		$form = $this->make_form( 1, 'Dry-run load failure form', $old_kek, CryptoContext::AAD_VERSION );
+		$this->form_rows = array( $this->make_form_row( $form ) );
+		$this->fail_results_for = $query_fragment;
+		$before = $this->snapshot_rotatable_rows();
+
+		$result = $this->rotation->rotate( base64_encode( $new_kek ), true );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertSame( 'dry_run', $result['state'] );
+		$this->assertContains( $expected_error, $result['errors'] );
+		$this->assertSame( array(), $this->updates );
+		$this->assertSame( $before, $this->snapshot_rotatable_rows() );
+	}
+
 	// ──────────────────────────────────────────────────
 	// rotate() — Execute (real rotation with transaction)
 	// ──────────────────────────────────────────────────
@@ -661,6 +844,242 @@ class KekRotationTest extends TestCase {
 
 		$this->assertFalse( $result['success'] );
 		$this->assertNotEmpty( $result['errors'] );
+	}
+
+	public static function locked_rotation_read_failures(): array {
+		return array(
+			'form header read' => array( 'FOR UPDATE', 'Could not load forms for KEK rotation.' ),
+			'submission header read' => array( 'dsgvo_submissions', 'Could not load submissions for KEK rotation.' ),
+			'file header read' => array( 'dsgvo_submission_files', 'Could not load file headers for KEK rotation.' ),
+		);
+	}
+
+	#[\PHPUnit\Framework\Attributes\DataProvider( 'locked_rotation_read_failures' )]
+	public function test_locked_header_read_failure_rolls_back_rotation_writes( string $query_fragment, string $message ): void {
+		$old_kek = random_bytes( 32 );
+		$new_kek = random_bytes( 32 );
+		$this->key_manager->shouldReceive( 'get_kek' )->andReturn( $old_kek );
+		$form = $this->make_form( 1, 'Read-failure rollback form', $old_kek, CryptoContext::AAD_VERSION );
+		$this->form_rows = array( $this->make_form_row( $form ) );
+		$this->fail_results_for = $query_fragment;
+		$before = $this->snapshot_rotatable_rows();
+
+		$result = $this->rotation->rotate( base64_encode( $new_kek ), false );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertSame( 'rolled_back', $result['state'] );
+		$this->assertSame( 0, $result['forms_rotated'] );
+		$this->assertContains( $message, $result['errors'] );
+		$this->assertContains( 'ROLLBACK', $this->database_events );
+		$this->assertNotContains( 'COMMIT', $this->database_events );
+		$this->assertSame( $before, $this->snapshot_rotatable_rows(), 'No wrapper, MAC, or guard mutation may remain after a failed locked read.' );
+	}
+
+	public function test_rotation_rejects_nontransactional_table_engine_before_transaction(): void {
+		$old_kek = random_bytes( 32 );
+		$this->key_manager->shouldReceive( 'get_kek' )->andReturn( $old_kek );
+		$this->rotation_table_engine = 'MyISAM';
+
+		$result = $this->rotation->rotate( $this->generate_kek(), false );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertSame( 'not_started', $result['state'] );
+		$this->assertContains( 'All KEK rotation header tables must use InnoDB.', $result['errors'] );
+		$this->assertNotContains( 'START TRANSACTION', $this->database_events );
+		$this->assertSame( array(), $this->updates );
+	}
+
+	public function test_rotation_start_transaction_failure_is_not_reported_as_started(): void {
+		$old_kek = random_bytes( 32 );
+		$this->key_manager->shouldReceive( 'get_kek' )->andReturn( $old_kek );
+		$form = $this->make_form( 1, 'Start failure form', $old_kek, CryptoContext::AAD_VERSION );
+		$this->form_rows = array( $this->make_form_row( $form ) );
+		$this->fail_transaction_start = true;
+		$before = $this->snapshot_rotatable_rows();
+
+		$result = $this->rotation->rotate( $this->generate_kek(), false );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertSame( 'not_started', $result['state'] );
+		$this->assertContains( 'Could not start KEK rotation transaction.', $result['errors'] );
+		$this->assertContains( 'START TRANSACTION', $this->database_events );
+		$this->assertNotContains( 'ROLLBACK', $this->database_events );
+		$this->assertSame( $before, $this->snapshot_rotatable_rows() );
+	}
+
+	public static function malformed_locked_guard_rows(): array {
+		return array(
+			'missing option_value column' => array( array() ),
+			'nonserializable guard value' => array( array( 'option_value' => array( 'unexpected-type' ) ) ),
+			'unserialized non-array guard' => array( array( 'option_value' => 'not-a-serialized-array' ) ),
+		);
+	}
+
+	#[\PHPUnit\Framework\Attributes\DataProvider( 'malformed_locked_guard_rows' )]
+	public function test_rotation_malformed_locked_guard_row_rolls_back_before_header_writes( array $guard_row ): void {
+		$old_kek = random_bytes( 32 );
+		$this->key_manager->shouldReceive( 'get_kek' )->andReturn( $old_kek );
+		$form = $this->make_form( 1, 'Malformed guard row form', $old_kek, CryptoContext::AAD_VERSION );
+		$this->form_rows = array( $this->make_form_row( $form ) );
+		$this->override_locked_guard_row = true;
+		$this->locked_guard_row_override = $guard_row;
+		$before = $this->snapshot_rotatable_rows();
+
+		$result = $this->rotation->rotate( $this->generate_kek(), false );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertSame( 'rolled_back', $result['state'] );
+		$this->assertNotContains( 'COMMIT', $this->database_events );
+		$this->assertSame( $before, $this->snapshot_rotatable_rows() );
+		$this->assertNotEmpty( $result['errors'] );
+	}
+
+	public static function malformed_guard_option_rows(): array {
+		return array(
+			'missing option value' => array( array(), 'storage is malformed' ),
+			'wrong option value type' => array( array( 'option_value' => array( 'not-a-string' ) ), 'storage is malformed' ),
+			'unserialized non-array guard' => array( array( 'option_value' => 'not-a-serialized-array' ), 'guard is malformed' ),
+		);
+	}
+
+	#[\PHPUnit\Framework\Attributes\DataProvider( 'malformed_guard_option_rows' )]
+	public function test_rotation_rejects_malformed_locked_guard_storage_without_committing( array $guard_row, string $message ): void {
+		$old_kek = random_bytes( 32 );
+		$this->key_manager->shouldReceive( 'get_kek' )->andReturn( $old_kek );
+		$form = $this->make_form( 1, 'Malformed locked option form', $old_kek, CryptoContext::AAD_VERSION );
+		$this->form_rows = array( $this->make_form_row( $form ) );
+		$this->override_locked_guard_row = true;
+		$this->locked_guard_row_override = $guard_row;
+		$before = $this->snapshot_rotatable_rows();
+
+		$result = $this->rotation->rotate( $this->generate_kek(), false );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertSame( 'rolled_back', $result['state'] );
+		$this->assertStringContainsString( $message, implode( ' | ', $result['errors'] ) );
+		$this->assertNotContains( 'COMMIT', $this->database_events );
+		$this->assertSame( $before, $this->snapshot_rotatable_rows() );
+	}
+
+	public static function rotation_row_update_failures(): array {
+		return array(
+			'submission MAC update' => array( 'dsgvo_submissions', 11, 'Submission #11 MAC update failed' ),
+			'file MAC update' => array( 'dsgvo_submission_files', 21, 'File row #21 MAC update failed' ),
+		);
+	}
+
+	#[\PHPUnit\Framework\Attributes\DataProvider( 'rotation_row_update_failures' )]
+	public function test_submission_or_file_mac_update_failure_rolls_back_all_rotation_headers( string $table, int $row_id, string $message ): void {
+		$old_kek = random_bytes( 32 );
+		$new_kek = random_bytes( 32 );
+		$this->key_manager->shouldReceive( 'get_kek' )->andReturn( $old_kek );
+		$form = $this->make_form( 1, 'Header update failure form', $old_kek, CryptoContext::AAD_VERSION );
+		$this->form_rows = array( $this->make_form_row( $form ) );
+		$this->submission_rows = array( $this->make_submission_row( $form, 11, CryptoContext::AAD_VERSION, $old_kek, 'rollback@example.test' ) );
+		$this->file_rows = array( $this->make_file_row( 21, $form, 11, 7, CryptoContext::AAD_VERSION, $old_kek ) );
+		$this->fail_update_for = array( 'table' => $table, 'id' => $row_id );
+		$before = $this->snapshot_rotatable_rows();
+
+		$result = $this->rotation->rotate( base64_encode( $new_kek ), false );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertSame( 'rolled_back', $result['state'] );
+		$this->assertContains( 'ROLLBACK', $this->database_events );
+		$this->assertNotContains( 'COMMIT', $this->database_events );
+		$this->assertStringContainsString( $message, implode( ' | ', $result['errors'] ) );
+		$this->assertSame( $before, $this->snapshot_rotatable_rows(), 'A failed row-MAC write must not leave a mixed-key state.' );
+	}
+
+	public function test_rewrap_roundtrip_mismatch_rolls_back_without_writing_form_wrapper(): void {
+		$old_kek = random_bytes( 32 );
+		$new_kek = random_bytes( 32 );
+		$this->key_manager->shouldReceive( 'get_kek' )->andReturn( $old_kek );
+		$form = $this->make_form( 1, 'Roundtrip mismatch form', $old_kek, CryptoContext::AAD_VERSION );
+		$this->form_rows = array( $this->make_form_row( $form ) );
+		$this->key_manager->shouldReceive( 'decrypt_form_dek_with_kek' )
+			->with( $new_kek, 1, Mockery::type( 'string' ), Mockery::type( 'string' ), CryptoContext::AAD_VERSION, Mockery::type( 'string' ) )
+			->once()
+			->andReturn( str_repeat( "\x7f", 32 ) );
+		$before = $this->snapshot_rotatable_rows();
+
+		$result = $this->rotation->rotate( base64_encode( $new_kek ), false );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertSame( 'rolled_back', $result['state'] );
+		$this->assertStringContainsString( 'DEK verification failed after re-wrapping', implode( ' | ', $result['errors'] ) );
+		$this->assertSame( $before, $this->snapshot_rotatable_rows() );
+		$this->assertNotContains( 'COMMIT', $this->database_events );
+	}
+
+	public function test_guard_resign_update_failure_rolls_back_form_and_manifest_changes(): void {
+		$old_kek = random_bytes( 32 );
+		$new_kek = random_bytes( 32 );
+		$this->key_manager->shouldReceive( 'get_kek' )->andReturn( $old_kek );
+		$form = $this->make_form( 1, 'Guard update failure form', $old_kek, CryptoContext::AAD_VERSION );
+		$this->form_rows = array( $this->make_form_row( $form ) );
+		$this->migration_guard = ( new CryptoAuthenticator( $this->fixture_key_manager ) )->create_migration_guard_with_kek(
+			$old_kek, hash( 'sha256', 'guard update trusted baseline' ), 1, 0, 0, '2026-12-14T00:00:00Z'
+		);
+		$this->fail_guard_update = true;
+		$before = $this->snapshot_rotatable_rows();
+
+		$result = $this->rotation->rotate( base64_encode( $new_kek ), false );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertSame( 'rolled_back', $result['state'] );
+		$this->assertContains( 'Could not re-sign the authenticated migration guard.', $result['errors'] );
+		$this->assertSame( $before, $this->snapshot_rotatable_rows() );
+		$this->assertNotContains( 'COMMIT', $this->database_events );
+	}
+
+	public function test_commit_failure_reports_uncertain_outcome_even_after_rollback_attempt(): void {
+		$old_kek = random_bytes( 32 );
+		$new_kek = random_bytes( 32 );
+		$this->key_manager->shouldReceive( 'get_kek' )->andReturn( $old_kek );
+		$form = $this->make_form( 1, 'Commit failure form', $old_kek, CryptoContext::AAD_VERSION );
+		$this->form_rows = array( $this->make_form_row( $form ) );
+		$this->fail_transaction_commit = true;
+		$before = $this->snapshot_rotatable_rows();
+
+		$result = $this->rotation->rotate( base64_encode( $new_kek ), false );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertSame( 'uncertain', $result['state'] );
+		$this->assertContains( 'COMMIT', $this->database_events );
+		$this->assertContains( 'ROLLBACK', $this->database_events );
+		$this->assertSame( $before, $this->snapshot_rotatable_rows() );
+	}
+
+	public function test_failed_rollback_is_reported_as_uncertain_and_never_as_success(): void {
+		$old_kek = random_bytes( 32 );
+		$new_kek = random_bytes( 32 );
+		$this->key_manager->shouldReceive( 'get_kek' )->andReturn( $old_kek );
+		$form = $this->make_form( 1, 'Rollback failure form', $old_kek, CryptoContext::AAD_VERSION );
+		$this->form_rows = array( $this->make_form_row( $form ) );
+		$this->fail_update_for = array( 'table' => 'dsgvo_forms', 'id' => 1 );
+		$this->fail_transaction_rollback = true;
+
+		$result = $this->rotation->rotate( base64_encode( $new_kek ), false );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertSame( 'uncertain', $result['state'] );
+		$this->assertStringContainsString( 'Rollback failed; the persisted KEK rotation state is uncertain.', implode( ' | ', $result['errors'] ) );
+		$this->assertNotContains( 'COMMIT', $this->database_events );
+	}
+
+	public function test_rotation_failure_audit_exception_is_reported_without_success_claim(): void {
+		$old_kek = random_bytes( 32 );
+		$this->key_manager->shouldReceive( 'get_kek' )->andReturn( $old_kek );
+		$form = $this->make_form( 1, 'Failure audit form', $old_kek, CryptoContext::AAD_VERSION );
+		$this->form_rows = array( $this->make_form_row( $form ) );
+		$this->fail_update_for = array( 'table' => 'dsgvo_forms', 'id' => 1 );
+		$this->audit_logger->shouldReceive( 'log' )->once()->andThrow( new \RuntimeException( 'failure audit unavailable' ) );
+
+		$result = $this->rotation->rotate( $this->generate_kek(), false );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertSame( 'rolled_back', $result['state'] );
+		$this->assertStringContainsString( 'KEK rotation failure could not be audited: failure audit unavailable', implode( ' | ', $result['errors'] ) );
 	}
 
 	// ──────────────────────────────────────────────────
@@ -945,25 +1364,9 @@ class KekRotationTest extends TestCase {
 		);
 
 		$rows = array(
-			$this->make_submission_row( $form1, 11, CryptoContext::AAD_VERSION, $new_kek, 'first@example.test' ),
-			$this->make_submission_row( $form2, 12, CryptoContext::AAD_VERSION, $new_kek, 'second@example.test' ),
+			$this->make_stale_lookup_row( $form1, 11, $new_kek, $old_kek, 'first@example.test' ),
+			$this->make_stale_lookup_row( $form2, 12, $new_kek, $old_kek, 'second@example.test' ),
 		);
-		$old_lookup_key = $this->fixture_key_manager->derive_hmac_key_from_kek( $old_kek );
-		foreach ( $rows as &$row ) {
-			$email = 11 === (int) $row['id'] ? 'first@example.test' : 'second@example.test';
-			$row['email_lookup_hash'] = $this->fixture_key_manager->calculate_lookup_hash_with_key( $old_lookup_key, $email );
-			$row['crypto_mac'] = ( new CryptoAuthenticator( $this->fixture_key_manager ) )->submission_mac_with_kek(
-				$new_kek,
-				(int) $row['form_id'],
-				(int) $row['id'],
-				(int) $row['crypto_version'],
-				$row['encrypted_data'],
-				$row['iv'],
-				$row['auth_tag'],
-				$row['email_lookup_hash']
-			);
-		}
-		unset( $row );
 		$rows[1]['crypto_mac'] = str_repeat( '0', 64 ); // Second row fails old-MAC verification.
 		$this->submission_rows = $rows;
 		$failed_row_before = $this->submission_rows[1];
@@ -1041,6 +1444,89 @@ class KekRotationTest extends TestCase {
 		$this->assertNotEmpty( $result['errors'] );
 	}
 
+	public function test_lookup_rehash_authenticates_v0_dek_with_completed_guard(): void {
+		$new_kek = random_bytes( 32 );
+		$form = $this->make_form( 1, 'Guarded v0 rehash form', $new_kek, CryptoContext::LEGACY_VERSION );
+		$this->form_rows = array( $this->make_form_row( $form ) );
+		$this->migration_guard = ( new CryptoAuthenticator( $this->fixture_key_manager ) )->create_migration_guard_with_kek(
+			$new_kek,
+			hash( 'sha256', 'completed v0 rehash baseline' ),
+			1,
+			0,
+			0,
+			'2026-12-14T00:00:00Z'
+		);
+
+		$result = $this->rotation->rehash_lookups( base64_encode( $new_kek ), 10 );
+
+		$this->assertTrue( $result['success'], implode( ' | ', $result['errors'] ) );
+		$this->assertTrue( $result['complete'] );
+		$this->assertSame( 'complete', $result['state'] );
+		$this->assertSame( 0, $result['submissions_total'] );
+		$this->assertSame( 1, $this->form_dek_decrypt_calls, 'The completed guard must validate before the legacy form DEK decrypt succeeds.' );
+	}
+
+	public function test_legacy_guard_helper_loads_and_verifies_manifest_when_no_locked_guard_is_supplied(): void {
+		$kek = random_bytes( 32 );
+		$this->migration_guard = ( new CryptoAuthenticator( $this->fixture_key_manager ) )->create_migration_guard_with_kek(
+			$kek, hash( 'sha256', 'helper-loaded guard fixture' ), 1, 2, 3, '2026-12-14T00:00:00Z'
+		);
+		$verified = false;
+		$arguments = array( $kek, &$verified );
+		$method = new \ReflectionMethod( KekRotation::class, 'require_legacy_guard_with_kek' );
+
+		$method->invokeArgs( $this->rotation, $arguments );
+
+		$this->assertTrue( $verified, 'The helper must authenticate the option-sourced completed guard before reusing the verified state.' );
+	}
+
+	public static function nullable_rotation_lookup_hashes(): array {
+		return array(
+			'sql null' => array( null ),
+			'empty stored string' => array( '' ),
+		);
+	}
+
+	#[\PHPUnit\Framework\Attributes\DataProvider( 'nullable_rotation_lookup_hashes' )]
+	public function test_rotation_reauthenticates_rows_with_null_or_empty_lookup_hash( ?string $stored_hash ): void {
+		$old_kek = random_bytes( 32 );
+		$new_kek = random_bytes( 32 );
+		$this->key_manager->shouldReceive( 'get_kek' )->andReturn( $old_kek );
+		$form = $this->make_form( 1, 'Nullable lookup rotation form', $old_kek, CryptoContext::AAD_VERSION );
+		$this->form_rows = array( $this->make_form_row( $form ) );
+		$row = $this->make_submission_row( $form, 11, CryptoContext::AAD_VERSION, $old_kek, 'nullable@example.test' );
+		$row['email_lookup_hash'] = $stored_hash;
+		$row['crypto_mac'] = ( new CryptoAuthenticator( $this->fixture_key_manager ) )->submission_mac_with_kek(
+			$old_kek, 1, 11, CryptoContext::AAD_VERSION, $row['encrypted_data'], $row['iv'], $row['auth_tag'], null
+		);
+		$this->submission_rows = array( $row );
+
+		$result = $this->rotation->rotate( base64_encode( $new_kek ), false );
+
+		$this->assertTrue( $result['success'], implode( ' | ', $result['errors'] ) );
+		$this->assertSame( 1, $result['forms_rotated'] );
+		$this->assertMatchesRegularExpression( '/^[a-f0-9]{64}$/', $this->submission_rows[0]['crypto_mac'] );
+		$this->assertSame( $stored_hash, $this->submission_rows[0]['email_lookup_hash'] );
+	}
+
+	public function test_rotation_rejects_malformed_packed_file_hash_and_rolls_back(): void {
+		$old_kek = random_bytes( 32 );
+		$new_kek = random_bytes( 32 );
+		$this->key_manager->shouldReceive( 'get_kek' )->andReturn( $old_kek );
+		$form = $this->make_form( 1, 'Malformed file hash rotation form', $old_kek, CryptoContext::AAD_VERSION );
+		$this->form_rows = array( $this->make_form_row( $form ) );
+		$this->file_rows = array( $this->make_file_row( 21, $form, 11, 7, CryptoContext::AAD_VERSION, $old_kek ) );
+		$this->file_rows[0]['crypto_cipher_hash'] = 'bad-hash';
+		$before = $this->snapshot_rotatable_rows();
+
+		$result = $this->rotation->rotate( base64_encode( $new_kek ), false );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertSame( 'rolled_back', $result['state'] );
+		$this->assertStringContainsString( 'File crypto cipher hash is invalid.', implode( ' | ', $result['errors'] ) );
+		$this->assertSame( $before, $this->snapshot_rotatable_rows() );
+	}
+
 	/**
 	 * @test
 	 * @security-relevant A failed first candidate leaves zero committed updates and reports incomplete, not partial.
@@ -1100,6 +1586,259 @@ class KekRotationTest extends TestCase {
 		}
 	}
 
+	public static function failed_lookup_counts(): array {
+		return array(
+			'null count' => array( null ),
+			'false count' => array( false ),
+		);
+	}
+
+	public function test_rehash_rejects_nonpositive_batch_size_before_lock_or_database_reads(): void {
+		try {
+			$this->rotation->rehash_lookups( $this->generate_kek(), 0 );
+			$this->fail( 'A nonpositive rehash batch size must be rejected before acquiring the maintenance lock.' );
+		} catch ( \RuntimeException $exception ) {
+			$this->assertStringContainsString( 'Batch size must be greater than zero', $exception->getMessage() );
+		}
+		$this->assertSame( array(), $this->database_events );
+		$this->assertSame( array(), $this->updates );
+	}
+
+	#[\PHPUnit\Framework\Attributes\DataProvider( 'failed_lookup_counts' )]
+	public function test_rehash_count_query_failure_returns_not_started_without_mutations( mixed $count ): void {
+		$new_kek = random_bytes( 32 );
+		$this->override_lookup_count = true;
+		$this->lookup_count_override = $count;
+
+		$result = $this->rotation->rehash_lookups( base64_encode( $new_kek ), 10 );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertTrue( $result['incomplete'] );
+		$this->assertSame( 'not_started', $result['state'] );
+		$this->assertSame( 0, $result['submissions_updated'] );
+		$this->assertStringContainsString( 'Could not count lookup rows', implode( ' ', $result['errors'] ) );
+		$this->assertSame( array(), $this->updates );
+		$this->assertNotEmpty( array_filter( $this->database_events, static fn ( string $event ): bool => str_contains( $event, 'RELEASE_LOCK' ) ) );
+	}
+
+	public function test_rehash_rejects_negative_lookup_count_without_updates(): void {
+		$this->override_lookup_count = true;
+		$this->lookup_count_override = '-1';
+
+		$result = $this->rotation->rehash_lookups( $this->generate_kek(), 10 );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertSame( 'not_started', $result['state'] );
+		$this->assertSame( 0, $result['submissions_updated'] );
+		$this->assertStringContainsString( 'Lookup row count was invalid', implode( ' ', $result['errors'] ) );
+		$this->assertSame( array(), $this->updates );
+	}
+
+	public function test_rehash_batch_query_failure_reports_incomplete_without_writes(): void {
+		$fixture = $this->prepare_rehash_candidate();
+		$this->override_lookup_count = true;
+		$this->lookup_count_override = '1';
+		$this->fail_results_for = 'LIMIT';
+
+		$result = $this->rotation->rehash_lookups( base64_encode( $fixture['new_kek'] ), 10 );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertSame( 'incomplete', $result['state'] );
+		$this->assertSame( 0, $result['submissions_processed'] );
+		$this->assertSame( 0, $result['submissions_updated'] );
+		$this->assertStringContainsString( 'batch query failed', implode( ' ', $result['errors'] ) );
+		$this->assertSame( array(), $this->updates );
+	}
+
+	public function test_rehash_empty_batch_before_candidate_total_reports_incomplete(): void {
+		$fixture = $this->prepare_rehash_candidate();
+		$this->override_lookup_count = true;
+		$this->lookup_count_override = '1';
+		$this->empty_results_for = 'LIMIT';
+
+		$result = $this->rotation->rehash_lookups( base64_encode( $fixture['new_kek'] ), 10 );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertSame( 'incomplete', $result['state'] );
+		$this->assertSame( 0, $result['submissions_processed'] );
+		$this->assertStringContainsString( 'stopped before all candidate rows were read', implode( ' ', $result['errors'] ) );
+		$this->assertSame( array(), $this->updates );
+	}
+
+	public function test_rehash_callback_failure_reports_committed_update_as_partial(): void {
+		$fixture = $this->prepare_rehash_candidate();
+		$original_ciphertext = $this->submission_rows[0]['encrypted_data'];
+
+		$result = $this->rotation->rehash_lookups(
+			base64_encode( $fixture['new_kek'] ),
+			10,
+			static function (): void {
+				throw new \RuntimeException( 'progress output failed' );
+			}
+		);
+
+		$this->assertFalse( $result['success'] );
+		$this->assertSame( 'partial', $result['state'] );
+		$this->assertSame( 1, $result['submissions_updated'] );
+		$this->assertSame( $original_ciphertext, $this->submission_rows[0]['encrypted_data'] );
+		$this->assertStringContainsString( 'Progress reporting failed after row updates may have committed', implode( ' ', $result['errors'] ) );
+		$this->assertNotEmpty( array_filter( $this->database_events, static fn ( string $event ): bool => str_contains( $event, 'RELEASE_LOCK' ) ) );
+	}
+
+	public function test_rehash_skips_candidate_when_decrypted_submission_has_no_email(): void {
+		$fixture = $this->prepare_rehash_candidate( false );
+		$before = $this->submission_rows[0];
+
+		$result = $this->rotation->rehash_lookups( base64_encode( $fixture['new_kek'] ), 10 );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertSame( 'incomplete', $result['state'] );
+		$this->assertSame( 1, $result['submissions_processed'] );
+		$this->assertSame( 1, $result['submissions_skipped'] );
+		$this->assertSame( 0, $result['submissions_errors'] );
+		$this->assertSame( $before, $this->submission_rows[0] );
+		$this->assertSame( array(), $this->updates );
+	}
+
+	public function test_rehash_candidate_with_missing_owning_form_is_skipped_untouched(): void {
+		$fixture = $this->prepare_rehash_candidate();
+		$this->submission_rows[0]['form_id'] = 99;
+		$before = $this->submission_rows[0];
+
+		$result = $this->rotation->rehash_lookups( base64_encode( $fixture['new_kek'] ), 10 );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertSame( 'incomplete', $result['state'] );
+		$this->assertSame( $before, $this->submission_rows[0] );
+		$this->assertStringContainsString( 'Owning form #99 is unavailable', implode( ' ', $result['errors'] ) );
+		$this->assertSame( array(), $this->updates );
+	}
+
+	public function test_rehash_rejects_malformed_lookup_hash_before_database_update(): void {
+		$fixture = $this->prepare_rehash_candidate();
+		$this->submission_rows[0]['email_lookup_hash'] = 'not-a-hash';
+		$this->submission_rows[0]['crypto_mac'] = ( new CryptoAuthenticator( $this->fixture_key_manager ) )->submission_mac_with_kek(
+			$fixture['new_kek'], 1, 11, CryptoContext::AAD_VERSION,
+			$this->submission_rows[0]['encrypted_data'], $this->submission_rows[0]['iv'], $this->submission_rows[0]['auth_tag'], 'not-a-hash'
+		);
+		$before = $this->submission_rows[0];
+
+		$result = $this->rotation->rehash_lookups( base64_encode( $fixture['new_kek'] ), 10 );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertSame( $before, $this->submission_rows[0] );
+		$this->assertStringContainsString( 'Email lookup hash metadata is malformed', implode( ' ', $result['errors'] ) );
+		$this->assertSame( array(), $this->updates );
+	}
+
+	public function test_rehash_database_update_failure_leaves_lookup_and_mac_tuple_unchanged(): void {
+		$fixture = $this->prepare_rehash_candidate();
+		$before = $this->submission_rows[0];
+		$this->fail_update_for = array( 'table' => 'dsgvo_submissions', 'id' => 11 );
+
+		$result = $this->rotation->rehash_lookups( base64_encode( $fixture['new_kek'] ), 10 );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertSame( 'incomplete', $result['state'] );
+		$this->assertSame( $before, $this->submission_rows[0] );
+		$this->assertStringContainsString( 'Could not atomically update email lookup hash and submission MAC', implode( ' ', $result['errors'] ) );
+		$this->assertCount( 1, array_filter( $this->updates, static fn ( array $update ): bool => str_contains( $update[0], 'dsgvo_submissions' ) ) );
+	}
+
+	public static function malformed_rehash_submission_rows(): array {
+		return array(
+			'missing form ID' => array( 'missing_form_id', 'Crypto header field form_id is missing' ),
+			'zero form ID' => array( 'zero_form_id', 'Crypto header field form_id must be positive' ),
+			'negative form ID' => array( 'negative_form_id', 'Crypto header field form_id is invalid' ),
+			'missing crypto version' => array( 'missing_version', 'crypto version is missing' ),
+			'unsupported crypto version' => array( 'unsupported_version', 'crypto version is unsupported' ),
+			'missing ciphertext' => array( 'missing_ciphertext', 'Crypto header field encrypted_data is missing' ),
+			'malformed MAC' => array( 'malformed_mac', 'has no valid crypto_mac' ),
+			'malformed lookup hash' => array( 'malformed_lookup_hash', 'Email lookup hash metadata is malformed' ),
+		);
+	}
+
+	#[\PHPUnit\Framework\Attributes\DataProvider( 'malformed_rehash_submission_rows' )]
+	public function test_rehash_malformed_submission_metadata_is_never_repaired( string $defect, string $message ): void {
+		$fixture = $this->prepare_rehash_candidate();
+		switch ( $defect ) {
+			case 'missing_form_id':
+				unset( $this->submission_rows[0]['form_id'] );
+				break;
+			case 'zero_form_id':
+				$this->submission_rows[0]['form_id'] = 0;
+				break;
+			case 'negative_form_id':
+				$this->submission_rows[0]['form_id'] = -1;
+				break;
+			case 'missing_version':
+				unset( $this->submission_rows[0]['crypto_version'] );
+				break;
+			case 'unsupported_version':
+				$this->submission_rows[0]['crypto_version'] = 99;
+				break;
+			case 'missing_ciphertext':
+				unset( $this->submission_rows[0]['encrypted_data'] );
+				break;
+			case 'malformed_mac':
+				$this->submission_rows[0]['crypto_mac'] = 'not-a-mac';
+				break;
+			case 'malformed_lookup_hash':
+				$this->submission_rows[0]['email_lookup_hash'] = 'not-a-hash';
+				break;
+		}
+		$before = $this->submission_rows[0];
+
+		$result = $this->rotation->rehash_lookups( base64_encode( $fixture['new_kek'] ), 10 );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertSame( $before, $this->submission_rows[0] );
+		$this->assertStringContainsString( $message, implode( ' ', $result['errors'] ) );
+		$this->assertSame( array(), $this->updates );
+	}
+
+	public function test_rehash_verifies_already_current_lookup_tuple_without_update(): void {
+		$new_kek = random_bytes( 32 );
+		$form = $this->make_form( 1, 'Already current lookup form', $new_kek, CryptoContext::AAD_VERSION );
+		$this->form_rows = array( $this->make_form_row( $form ) );
+		$row = $this->make_submission_row( $form, 11, CryptoContext::AAD_VERSION, $new_kek, 'already-current@example.test' );
+		$this->submission_rows = array( $row );
+
+		$result = $this->rotation->rehash_lookups( base64_encode( $new_kek ), 10 );
+
+		$this->assertTrue( $result['success'], implode( ' | ', $result['errors'] ) );
+		$this->assertTrue( $result['complete'] );
+		$this->assertSame( 'complete', $result['state'] );
+		$this->assertSame( 1, $result['submissions_rehashed'] );
+		$this->assertSame( 0, $result['submissions_updated'] );
+		$this->assertSame( array(), $this->updates );
+		$this->assertSame( $row, $this->submission_rows[0] );
+	}
+
+	public function test_rehash_candidate_count_race_never_reports_success(): void {
+		$new_kek = random_bytes( 32 );
+		$old_kek = random_bytes( 32 );
+		$form1 = $this->make_form( 1, 'Candidate race form 1', $new_kek, CryptoContext::AAD_VERSION );
+		$form2 = $this->make_form( 2, 'Candidate race form 2', $new_kek, CryptoContext::AAD_VERSION );
+		$this->form_rows = array( $this->make_form_row( $form1 ), $this->make_form_row( $form2 ) );
+		$this->submission_rows = array(
+			$this->make_stale_lookup_row( $form1, 11, $new_kek, $old_kek, 'race-one@example.test' ),
+			$this->make_stale_lookup_row( $form2, 12, $new_kek, $old_kek, 'race-two@example.test' ),
+		);
+		$this->override_lookup_count = true;
+		$this->lookup_count_override = '1';
+
+		$result = $this->rotation->rehash_lookups( base64_encode( $new_kek ), 10 );
+
+		$this->assertFalse( $result['success'] );
+		$this->assertFalse( $result['complete'] );
+		$this->assertSame( 'partial', $result['state'] );
+		$this->assertSame( 1, $result['submissions_total'] );
+		$this->assertSame( 2, $result['submissions_processed'] );
+		$this->assertSame( 2, $result['submissions_updated'] );
+		$this->assertStringContainsString( 'stopped before all candidate rows were processed', implode( ' ', $result['errors'] ) );
+	}
+
 	/**
 	 * @test
 	 * @security-relevant Final audit failure reports already-committed per-row rehashes as partial, not complete.
@@ -1112,25 +1851,9 @@ class KekRotationTest extends TestCase {
 		$form2 = $this->make_form( 2, 'Rehash form 2', $new_kek, CryptoContext::AAD_VERSION );
 		$this->form_rows = array( $this->make_form_row( $form1 ), $this->make_form_row( $form2 ) );
 		$this->submission_rows = array(
-			$this->make_submission_row( $form1, 11, CryptoContext::AAD_VERSION, $new_kek, 'first@example.test' ),
-			$this->make_submission_row( $form2, 12, CryptoContext::AAD_VERSION, $new_kek, 'second@example.test' ),
+			$this->make_stale_lookup_row( $form1, 11, $new_kek, $old_kek, 'first@example.test' ),
+			$this->make_stale_lookup_row( $form2, 12, $new_kek, $old_kek, 'second@example.test' ),
 		);
-		$old_lookup_key = $this->fixture_key_manager->derive_hmac_key_from_kek( $old_kek );
-		foreach ( $this->submission_rows as &$row ) {
-			$email = 11 === (int) $row['id'] ? 'first@example.test' : 'second@example.test';
-			$row['email_lookup_hash'] = $this->fixture_key_manager->calculate_lookup_hash_with_key( $old_lookup_key, $email );
-			$row['crypto_mac'] = ( new CryptoAuthenticator( $this->fixture_key_manager ) )->submission_mac_with_kek(
-				$new_kek,
-				(int) $row['form_id'],
-				(int) $row['id'],
-				(int) $row['crypto_version'],
-				$row['encrypted_data'],
-				$row['iv'],
-				$row['auth_tag'],
-				$row['email_lookup_hash']
-			);
-		}
-		unset( $row );
 		$original_ciphertexts = array_column( $this->submission_rows, 'encrypted_data', 'id' );
 		$audit_call = 0;
 		$this->audit_logger->shouldReceive( 'require_log' )->times( 2 )->andReturnUsing(

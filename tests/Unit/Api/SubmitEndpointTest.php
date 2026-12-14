@@ -246,7 +246,7 @@ class SubmitEndpointTest extends TestCase {
 	 *
 	 * @return Form The mock form.
 	 */
-	private function setup_successful_flow( array $form_overrides = [], array $locked_overrides = [], ?bool $captcha_enabled = null, ?callable $observe_row = null, ?callable $locked_row_provider = null, ?callable $consent_row_provider = null ): Form {
+	private function setup_successful_flow( array $form_overrides = [], array $locked_overrides = [], ?bool $captcha_enabled = null, ?callable $observe_row = null, ?callable $locked_row_provider = null, ?callable $consent_row_provider = null, ?string $encrypted_crypto_mac = null, array $validated_fields = array( 'name' => 'Test' ), ?string $lookup_hash = null ): Form {
 		$form = $this->make_form( $form_overrides );
 		if ( null !== $captcha_enabled ) {
 			$form->captcha_enabled = $captcha_enabled;
@@ -268,22 +268,22 @@ class SubmitEndpointTest extends TestCase {
 
 		// FieldValidator: no errors.
 		$this->validator->shouldReceive( 'validate' )->andReturn( [
-			'sanitized' => [ 'name' => 'Test' ],
+			'sanitized' => $validated_fields,
 			'errors'    => [],
 		] );
 
 		// Encryption.
 		$this->encryption->shouldReceive( 'is_available' )->andReturn( true );
 		$this->encryption->shouldReceive( 'encrypt_submission_versioned' )
-			->with( array( 'name' => 'Test' ), $form->encrypted_dek, $form->dek_iv, $form->id, 42, $form->crypto_version, $form->crypto_mac, null )
+			->with( $validated_fields, $form->encrypted_dek, $form->dek_iv, $form->id, 42, $form->crypto_version, $form->crypto_mac, $lookup_hash )
 			->andReturn( [
 			'encrypted_data' => 'enc-data',
-			'iv'             => 'enc-iv',
-			'auth_tag'       => 'enc-tag',
-			'crypto_version' => 1,
-			'crypto_mac'     => str_repeat( 'b', 64 ),
+				'iv'             => 'enc-iv',
+				'auth_tag'       => 'enc-tag',
+				'crypto_version' => 1,
+				'crypto_mac'     => $encrypted_crypto_mac ?? str_repeat( 'b', 64 ),
 			] );
-		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )->andReturn( null );
+		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )->andReturn( $lookup_hash );
 
 		// Save: mock wpdb->insert for Submission.
 		$wpdb->insert_id = 42;
@@ -298,7 +298,11 @@ class SubmitEndpointTest extends TestCase {
 		$this->notification->shouldReceive( 'notify' )->byDefault();
 
 		// is_email for lookup_hash.
-		Functions\when( 'is_email' )->justReturn( false );
+		if ( null === $lookup_hash ) {
+			Functions\when( 'is_email' )->justReturn( false );
+		} else {
+			Functions\when( 'is_email' )->alias( static fn ( $value ): bool => $value === 'test@example.com' );
+		}
 
 		return $form;
 	}
@@ -847,6 +851,337 @@ class SubmitEndpointTest extends TestCase {
 
 	/**
 	 * @test
+	 * Invalid file version, MAC, or cipher hash causes rejection and cleanup of the unusable upload.
+	 */
+	public function test_file_crypto_headers_are_validated_and_invalid_uploads_deleted(): void {
+		$form = $this->make_form( array( 'crypto_version' => 1, 'crypto_mac' => str_repeat( 'f', 64 ) ) );
+		$field = new Field();
+		$field->id = 4;
+		$field->form_id = 1;
+		$field->field_type = 'file';
+		$field->name = 'document';
+		$field->label = 'Document';
+		$field->file_config = array( 'allowed_types' => array( 'pdf' ), 'max_size_mb' => 5 );
+		$file = array( 'name' => 'fixture.pdf', 'type' => 'application/pdf', 'tmp_name' => 'fixture-upload', 'error' => UPLOAD_ERR_OK, 'size' => 12 );
+		$valid_mac = str_repeat( 'a', 64 );
+		$valid_hash = str_repeat( 'b', 64 );
+		$invalid_results = array(
+			array( 'file_path' => '/fixture/bad-version', 'crypto_version' => 0, 'crypto_mac' => $valid_mac, 'crypto_cipher_hash' => $valid_hash ),
+			array( 'file_path' => '/fixture/bad-mac', 'crypto_version' => 1, 'crypto_mac' => 'bad-mac', 'crypto_cipher_hash' => $valid_hash ),
+			array( 'file_path' => '/fixture/bad-cipher-hash', 'crypto_version' => 1, 'crypto_mac' => $valid_mac, 'crypto_cipher_hash' => 'bad-hash' ),
+		);
+		$GLOBALS['wpdb']->insert_id = 91;
+		$GLOBALS['wpdb']->shouldReceive( 'insert' )->times( 3 )->andReturn( 1, 1, 1 );
+		$this->file_handler->shouldReceive( 'handle_upload' )->times( 3 )->andReturn( ...$invalid_results );
+		foreach ( $invalid_results as $invalid_result ) {
+			$this->file_handler->shouldReceive( 'delete_file' )->once()->with( $invalid_result['file_path'] )->andReturn( true );
+		}
+		$method = new \ReflectionMethod( SubmitEndpoint::class, 'process_single_file_upload' );
+		$method->setAccessible( true );
+
+		foreach ( $invalid_results as $_invalid_result ) {
+			$result = $method->invoke( $this->endpoint, $file, $form, $field, 42 );
+			$this->assertInstanceOf( \WP_Error::class, $result );
+			$this->assertSame( 'file_crypto_version_invalid', $result->get_error_code() );
+			$this->assertSame( 500, $result->get_error_data()['status'] );
+		}
+	}
+
+	/**
+	 * @test
+	 * An optional missing file is skipped and valid versioned metadata is returned for an uploaded file.
+	 */
+	public function test_optional_file_is_skipped_and_valid_file_metadata_is_appended(): void {
+		$form = $this->make_form( array( 'crypto_version' => 1, 'crypto_mac' => str_repeat( 'f', 64 ) ) );
+		$optional_field = new Field();
+		$optional_field->id = 3;
+		$optional_field->form_id = 1;
+		$optional_field->field_type = 'file';
+		$optional_field->name = 'optional_document';
+		$optional_field->is_required = false;
+		$upload_field = new Field();
+		$upload_field->id = 4;
+		$upload_field->form_id = 1;
+		$upload_field->field_type = 'file';
+		$upload_field->name = 'document';
+		$upload_field->label = 'Document';
+		$upload_field->file_config = array( 'allowed_types' => array( 'pdf' ), 'max_size_mb' => 5 );
+		$file = array( 'name' => 'fixture.pdf', 'type' => 'application/pdf', 'tmp_name' => 'fixture-upload', 'error' => UPLOAD_ERR_OK, 'size' => 12 );
+		$request = Mockery::mock( \WP_REST_Request::class );
+		$request->shouldReceive( 'get_file_params' )->once()->andReturn( array( 'document' => $file ) );
+		$GLOBALS['wpdb']->insert_id = 91;
+		$GLOBALS['wpdb']->shouldReceive( 'insert' )->once()->andReturn( 1 );
+		$this->file_handler->shouldReceive( 'handle_upload' )
+			->once()
+			->with(
+				$file,
+				1,
+				$form->encrypted_dek,
+				$form->dek_iv,
+				array( 'pdf' => 'application/pdf' ),
+				5 * 1024 * 1024,
+				array(
+					'form_id' => 1,
+					'submission_id' => 42,
+					'file_id' => 91,
+					'field_id' => 4,
+					'form_crypto_version' => 1,
+					'form_crypto_mac' => str_repeat( 'f', 64 ),
+				)
+			)
+			->andReturn( array(
+				'file_path' => '/fixture/valid.pdf',
+				'original_name' => 'fixture.pdf',
+				'mime_type' => 'application/pdf',
+				'file_size' => 12,
+				'encrypted_key' => 'wrapped-file-key',
+				'crypto_version' => 1,
+				'crypto_mac' => str_repeat( 'a', 64 ),
+				'crypto_cipher_hash' => str_repeat( 'b', 64 ),
+			) );
+		$method = new \ReflectionMethod( SubmitEndpoint::class, 'process_file_uploads' );
+		$method->setAccessible( true );
+
+		$result = $method->invoke( $this->endpoint, $request, $form, array( $optional_field, $upload_field ), 42 );
+
+		$this->assertCount( 1, $result );
+		$this->assertSame( 4, $result[0]['field_id'] );
+		$this->assertSame( 91, $result[0]['file_id'] );
+		$this->assertSame( str_repeat( 'a', 64 ), $result[0]['crypto_mac'] );
+		$this->assertSame( str_repeat( 'b', 64 ), $result[0]['crypto_cipher_hash'] );
+	}
+
+	/**
+	 * @test
+	 * An error on a later file removes earlier completed uploads without touching real files.
+	 */
+	public function test_later_file_error_cleans_up_prior_completed_upload(): void {
+		$form = $this->make_form( array( 'crypto_version' => 1, 'crypto_mac' => str_repeat( 'f', 64 ) ) );
+		$first_field = new Field();
+		$first_field->id = 3;
+		$first_field->form_id = 1;
+		$first_field->field_type = 'file';
+		$first_field->name = 'first';
+		$first_field->file_config = array( 'allowed_types' => array( 'pdf' ), 'max_size_mb' => 5 );
+		$second_field = new Field();
+		$second_field->id = 4;
+		$second_field->form_id = 1;
+		$second_field->field_type = 'file';
+		$second_field->name = 'second';
+		$second_field->file_config = array( 'allowed_types' => array( 'pdf' ), 'max_size_mb' => 5 );
+		$files = array(
+			'first' => array( 'name' => 'first.pdf', 'type' => 'application/pdf', 'tmp_name' => 'first-upload', 'error' => UPLOAD_ERR_OK, 'size' => 12 ),
+			'second' => array( 'name' => 'second.pdf', 'type' => 'application/pdf', 'tmp_name' => 'second-upload', 'error' => UPLOAD_ERR_OK, 'size' => 12 ),
+		);
+		$request = Mockery::mock( \WP_REST_Request::class );
+		$request->shouldReceive( 'get_file_params' )->once()->andReturn( $files );
+		$GLOBALS['wpdb']->insert_id = 91;
+		$GLOBALS['wpdb']->shouldReceive( 'insert' )->twice()->andReturn( 1, 1 );
+		$upload_calls = 0;
+		$this->file_handler->shouldReceive( 'handle_upload' )->twice()->andReturnUsing(
+			static function () use ( &$upload_calls ): array {
+				++$upload_calls;
+				if ( 1 === $upload_calls ) {
+					return array(
+						'file_path' => '/fixture/first.pdf', 'original_name' => 'first.pdf',
+						'mime_type' => 'application/pdf', 'file_size' => 12, 'encrypted_key' => 'wrapped',
+						'crypto_version' => 1, 'crypto_mac' => str_repeat( 'a', 64 ), 'crypto_cipher_hash' => str_repeat( 'b', 64 ),
+					);
+				}
+				throw new \RuntimeException( 'later upload failed' );
+			}
+		);
+		$this->file_handler->shouldReceive( 'delete_file' )->once()->with( '/fixture/first.pdf' )->andReturn( true );
+		$method = new \ReflectionMethod( SubmitEndpoint::class, 'process_file_uploads' );
+		$method->setAccessible( true );
+
+		$result = $method->invoke( $this->endpoint, $request, $form, array( $first_field, $second_field ), 42 );
+
+		$this->assertInstanceOf( \WP_Error::class, $result );
+		$this->assertSame( 'file_upload_failed', $result->get_error_code() );
+	}
+
+	/**
+	 * @test
+	 * File-row finalization persists the authenticated headers and rejects zero/false database updates.
+	 */
+	public function test_file_record_finalization_persists_crypto_headers_and_fails_on_bad_update(): void {
+		$file = array(
+			'file_id' => 91,
+			'field_id' => 4,
+			'file_path' => '/fixture/document.pdf',
+			'original_name' => 'document.pdf',
+			'mime_type' => 'application/pdf',
+			'file_size' => 12,
+			'encrypted_key' => 'wrapped-file-key',
+			'crypto_version' => 1,
+			'crypto_mac' => str_repeat( 'a', 64 ),
+			'crypto_cipher_hash' => str_repeat( 'b', 64 ),
+		);
+		$persisted = array();
+		$GLOBALS['wpdb']->last_error = 'fixture update failed';
+		$GLOBALS['wpdb']->shouldReceive( 'update' )
+			->times( 3 )
+			->with(
+				'wp_dsgvo_submission_files',
+				Mockery::on(
+					static function ( array $data ) use ( &$persisted ): bool {
+						$persisted[] = $data;
+						return true;
+					}
+				),
+				array( 'id' => 91, 'submission_id' => 42, 'field_id' => 4 ),
+				array( '%s', '%s', '%s', '%d', '%s', '%d', '%s', '%s' ),
+				array( '%d', '%d', '%d' )
+			)
+			->andReturn( 1, 0, false );
+		$method = new \ReflectionMethod( SubmitEndpoint::class, 'save_file_records' );
+		$method->setAccessible( true );
+		$method->invoke( $this->endpoint, 42, array( $file ) );
+		$this->assertSame( 1, $persisted[0]['crypto_version'] );
+		$this->assertSame( str_repeat( 'a', 64 ), $persisted[0]['crypto_mac'] );
+		$this->assertSame( str_repeat( 'b', 64 ), $persisted[0]['crypto_cipher_hash'] );
+
+		for ( $failure_attempt = 0; $failure_attempt < 2; ++$failure_attempt ) {
+			try {
+				$method->invoke( $this->endpoint, 42, array( $file ) );
+				$this->fail( 'An unsuccessful file-row update must throw.' );
+			} catch ( \RuntimeException $error ) {
+				$this->assertStringContainsString( 'Failed to finalize file record for submission 42', $error->getMessage() );
+			}
+		}
+	}
+
+	/**
+	 * @test
+	 * Reserved file rows persist their crypto headers, and zero/false updates fail closed.
+	 */
+	public function test_save_file_records_persists_crypto_headers_and_rejects_failed_updates(): void {
+		$file = array(
+			'file_id' => 91,
+			'field_id' => 4,
+			'file_path' => '/fixture/document.pdf',
+			'original_name' => 'document.pdf',
+			'mime_type' => 'application/pdf',
+			'file_size' => 12,
+			'encrypted_key' => 'wrapped-file-key',
+			'crypto_version' => 1,
+			'crypto_mac' => str_repeat( 'a', 64 ),
+			'crypto_cipher_hash' => str_repeat( 'b', 64 ),
+		);
+		$wpdb = $GLOBALS['wpdb'];
+		$wpdb->last_error = 'fixture update failed';
+		$captured = null;
+		$wpdb->shouldReceive( 'update' )->once()->andReturnUsing(
+			function ( string $table, array $data, array $where, array $formats, array $where_formats ) use ( &$captured ): int {
+				$captured = array( $table, $data, $where, $formats, $where_formats );
+				return 1;
+			}
+		);
+		$method = new \ReflectionMethod( SubmitEndpoint::class, 'save_file_records' );
+		$method->setAccessible( true );
+		$method->invoke( $this->endpoint, 42, array( $file ) );
+
+		$this->assertSame( 'wp_dsgvo_submission_files', $captured[0] );
+		$this->assertSame( 1, $captured[1]['crypto_version'] );
+		$this->assertSame( str_repeat( 'a', 64 ), $captured[1]['crypto_mac'] );
+		$this->assertSame( str_repeat( 'b', 64 ), $captured[1]['crypto_cipher_hash'] );
+		$this->assertSame( array( 'id' => 91, 'submission_id' => 42, 'field_id' => 4 ), $captured[2] );
+
+		$wpdb->shouldReceive( 'update' )->once()->andReturn( 0 );
+		try {
+			$method->invoke( $this->endpoint, 42, array( $file ) );
+			$this->fail( 'A zero-row file metadata update must fail.' );
+		} catch ( \ReflectionException $error ) {
+			$this->fail( 'Unexpected reflection error: ' . $error->getMessage() );
+		} catch ( \RuntimeException $error ) {
+			$this->assertStringContainsString( 'Failed to finalize file record for submission 42', $error->getMessage() );
+		}
+
+		$wpdb->shouldReceive( 'update' )->once()->andReturn( false );
+		$this->expectException( \RuntimeException::class );
+		$this->expectExceptionMessage( 'Failed to finalize file record for submission 42' );
+		$method->invoke( $this->endpoint, 42, array( $file ) );
+	}
+
+	/**
+	 * @test
+	 * A failed final-storage transaction start returns save_failed without reserving a submission ID.
+	 */
+	public function test_final_storage_start_failure_returns_save_failed(): void {
+		$form = $this->make_form( array( 'legal_basis' => 'contract' ) );
+		$this->mock_public_transients( $form );
+		Functions\when( 'wp_verify_nonce' )->justReturn( true );
+		Functions\when( 'current_time' )->justReturn( '2026-04-17 12:00:00' );
+		$this->mock_transactional_row_reads( $form );
+		$this->encryption->shouldReceive( 'is_available' )->andReturn( true );
+		$this->encryption->shouldNotReceive( 'encrypt_submission_versioned' );
+		$this->captcha->shouldNotReceive( 'verify' );
+		$this->validator->shouldReceive( 'validate' )->andReturn( array( 'sanitized' => array( 'name' => 'Test' ), 'errors' => array() ) );
+		$this->notification->shouldNotReceive( 'notify' );
+		$this->file_handler->shouldNotReceive( 'handle_upload' );
+		$wpdb = $GLOBALS['wpdb'];
+		$wpdb->shouldReceive( 'get_results' )->once()->andReturn( array() );
+		$transaction_log = array();
+		$start_count = 0;
+		$wpdb->shouldReceive( 'query' )->zeroOrMoreTimes()->andReturnUsing(
+			static function ( string $sql ) use ( &$transaction_log, &$start_count ): bool {
+				$transaction_log[] = $sql;
+				if ( 'START TRANSACTION' === $sql ) {
+					++$start_count;
+					return 1 === $start_count;
+				}
+				return true;
+			}
+		);
+		$wpdb->shouldNotReceive( 'insert' );
+
+		$result = $this->endpoint->handle_submission( $this->make_request( array(
+			'form_id'  => 1,
+			'_wpnonce' => 'valid',
+			'fields'   => array( 'name' => 'Test' ),
+		) ) );
+
+		$this->assertInstanceOf( \WP_Error::class, $result );
+		$this->assertSame( 'save_failed', $result->get_error_code() );
+		$this->assertSame( array( 'START TRANSACTION', 'COMMIT', 'START TRANSACTION' ), $transaction_log );
+	}
+
+	/**
+	 * @test
+	 * A failed final-row update rolls the storage transaction back without a success response.
+	 */
+	public function test_final_submission_update_failure_rolls_back(): void {
+		$this->setup_successful_flow( array( 'legal_basis' => 'contract' ) );
+		$GLOBALS['wpdb']->shouldReceive( 'update' )->once()->andReturn( false );
+
+		$result = $this->endpoint->handle_submission( $this->make_request( array(
+			'form_id'  => 1,
+			'_wpnonce' => 'valid',
+			'fields'   => array( 'name' => 'Test' ),
+		) ) );
+
+		$this->assertInstanceOf( \WP_Error::class, $result );
+		$this->assertSame( 'save_failed', $result->get_error_code() );
+		$this->assertSame( 500, $result->get_error_data()['status'] );
+	}
+
+	/**
+	 * @test
+	 * Reserving a submission row fails closed when its placeholder insert fails.
+	 */
+	public function test_submission_id_reservation_fails_when_placeholder_insert_fails(): void {
+		$GLOBALS['wpdb']->shouldReceive( 'insert' )->once()->andReturn( false );
+		$method = new \ReflectionMethod( SubmitEndpoint::class, 'reserve_submission_id' );
+		$method->setAccessible( true );
+
+		$this->expectException( \RuntimeException::class );
+		$this->expectExceptionMessage( 'Failed to reserve submission ID.' );
+		$method->invoke( $this->endpoint, 1 );
+	}
+
+	/**
+	 * @test
 	 * @security-relevant A deletion-pending row found under FOR UPDATE is rejected before ID reservation or upload.
 	 */
 	public function test_locked_deletion_pending_form_is_rejected_before_reserving_submission(): void {
@@ -870,6 +1205,305 @@ class SubmitEndpointTest extends TestCase {
 
 		$this->assertInstanceOf( \WP_Error::class, $result );
 		$this->assertSame( 'form_not_found', $result->get_error_code() );
+	}
+
+	/**
+	 * @test
+	 * A thrown preflight lock error rolls back and returns the neutral 503 error.
+	 */
+	public function test_preflight_lock_exception_rolls_back_and_returns_503(): void {
+		$form = $this->make_form( array( 'legal_basis' => 'contract' ) );
+		$this->mock_public_transients( $form );
+		Functions\when( 'wp_verify_nonce' )->justReturn( true );
+		$this->mock_transactional_row_reads(
+			$form,
+			null,
+			array(),
+			null,
+			static function ( array $row ): array { throw new \RuntimeException( 'lock storage failed' ); }
+		);
+		$this->encryption->shouldReceive( 'is_available' )->andReturn( true );
+		$this->captcha->shouldNotReceive( 'verify' );
+		$this->validator->shouldNotReceive( 'validate' );
+		$this->encryption->shouldNotReceive( 'encrypt_submission_versioned' );
+		$this->file_handler->shouldNotReceive( 'handle_upload' );
+		$this->ip_resolver->shouldNotReceive( 'resolve' );
+		$wpdb = $GLOBALS['wpdb'];
+		$wpdb->shouldReceive( 'query' )->once()->with( 'START TRANSACTION' )->andReturn( 1 );
+		$wpdb->shouldReceive( 'query' )->once()->with( 'ROLLBACK' )->andReturn( 1 );
+		$wpdb->shouldNotReceive( 'insert' );
+
+		$result = $this->endpoint->handle_submission( $this->make_request( array(
+			'form_id'  => 1,
+			'_wpnonce' => 'valid',
+			'fields'   => array( 'name' => 'Test' ),
+		) ) );
+
+		$this->assertInstanceOf( \WP_Error::class, $result );
+		$this->assertSame( 'form_preflight_failed', $result->get_error_code() );
+		$this->assertSame( 503, $result->get_error_data()['status'] );
+	}
+
+	/**
+	 * @test
+	 * Non-InnoDB storage fails closed before the preflight starts a transaction.
+	 */
+	public function test_preflight_myisam_table_fails_before_transaction(): void {
+		$form = $this->make_form( array( 'legal_basis' => 'contract' ) );
+		$this->mock_public_transients( $form );
+		Functions\when( 'wp_verify_nonce' )->justReturn( true );
+		$this->encryption->shouldReceive( 'is_available' )->andReturn( true );
+		$wpdb = $GLOBALS['wpdb'];
+		$wpdb->shouldReceive( 'get_row' )
+			->with( Mockery::on( static fn ( string $sql ): bool => str_contains( $sql, 'SHOW TABLE STATUS' ) ), ARRAY_A )
+			->once()
+			->andReturn( array( 'Engine' => 'MyISAM' ) );
+		$wpdb->shouldNotReceive( 'query' );
+		$wpdb->shouldNotReceive( 'insert' );
+		$this->captcha->shouldNotReceive( 'verify' );
+		$this->validator->shouldNotReceive( 'validate' );
+
+		$result = $this->endpoint->handle_submission( $this->make_request( array(
+			'form_id'  => 1,
+			'_wpnonce' => 'valid',
+			'fields'   => array( 'name' => 'Test' ),
+		) ) );
+
+		$this->assertInstanceOf( \WP_Error::class, $result );
+		$this->assertSame( 'form_preflight_failed', $result->get_error_code() );
+		$this->assertSame( 503, $result->get_error_data()['status'] );
+	}
+
+	/**
+	 * @test
+	 * A locked form row disappearing during preflight returns 404 and rolls the transaction back.
+	 */
+	public function test_preflight_non_array_locked_form_row_returns_404_and_rolls_back(): void {
+		$form = $this->make_form( array( 'legal_basis' => 'contract' ) );
+		$this->mock_public_transients( $form );
+		Functions\when( 'wp_verify_nonce' )->justReturn( true );
+		$this->mock_transactional_row_reads( $form, null, array(), null, static fn ( array $row ) => false );
+		$this->encryption->shouldReceive( 'is_available' )->andReturn( true );
+		$this->captcha->shouldNotReceive( 'verify' );
+		$this->validator->shouldNotReceive( 'validate' );
+		$this->encryption->shouldNotReceive( 'encrypt_submission_versioned' );
+		$wpdb = $GLOBALS['wpdb'];
+		$wpdb->shouldReceive( 'query' )->once()->with( 'START TRANSACTION' )->andReturn( 1 );
+		$wpdb->shouldReceive( 'query' )->once()->with( 'ROLLBACK' )->andReturn( 1 );
+		$wpdb->shouldNotReceive( 'insert' );
+
+		$result = $this->endpoint->handle_submission( $this->make_request( array(
+			'form_id'  => 1,
+			'_wpnonce' => 'valid',
+			'fields'   => array( 'name' => 'Test' ),
+		) ) );
+
+		$this->assertInstanceOf( \WP_Error::class, $result );
+		$this->assertSame( 'form_not_found', $result->get_error_code() );
+		$this->assertSame( 404, $result->get_error_data()['status'] );
+	}
+
+	/**
+	 * @test
+	 * Unexpected preflight exceptions roll back and become a neutral service-unavailable response.
+	 */
+	public function test_preflight_exception_rolls_back_and_returns_503(): void {
+		$form = $this->make_form( array( 'legal_basis' => 'contract' ) );
+		$this->mock_public_transients( $form );
+		Functions\when( 'wp_verify_nonce' )->justReturn( true );
+		$this->mock_transactional_row_reads(
+			$form,
+			null,
+			array(),
+			null,
+			static function ( array $row ): array { throw new \RuntimeException( 'locked read failed' ); }
+		);
+		$GLOBALS['wpdb']->shouldReceive( 'get_row' )
+			->with( Mockery::on( static fn ( string $sql ): bool => str_contains( $sql, 'FOR UPDATE' ) ), ARRAY_A )
+			->once()
+			->andThrow( new \RuntimeException( 'locked read failed' ) );
+		$this->encryption->shouldReceive( 'is_available' )->andReturn( true );
+		$this->captcha->shouldNotReceive( 'verify' );
+		$this->validator->shouldNotReceive( 'validate' );
+		$this->encryption->shouldNotReceive( 'encrypt_submission_versioned' );
+		$this->file_handler->shouldNotReceive( 'handle_upload' );
+		$this->ip_resolver->shouldNotReceive( 'resolve' );
+		$wpdb = $GLOBALS['wpdb'];
+		$wpdb->shouldReceive( 'query' )->once()->with( 'START TRANSACTION' )->andReturn( 1 );
+		$wpdb->shouldReceive( 'query' )->once()->with( 'ROLLBACK' )->andReturn( 1 );
+		$wpdb->shouldNotReceive( 'insert' );
+
+		$result = $this->endpoint->handle_submission( $this->make_request( array(
+			'form_id'  => 1,
+			'_wpnonce' => 'valid',
+			'fields'   => array( 'name' => 'Test' ),
+		) ) );
+
+		$this->assertInstanceOf( \WP_Error::class, $result );
+		$this->assertSame( 'form_preflight_failed', $result->get_error_code() );
+		$this->assertSame( 503, $result->get_error_data()['status'] );
+	}
+
+	/**
+	 * @test
+	 * A nontransactional table fails preflight before any transaction or submission write.
+	 */
+	public function test_preflight_unknown_storage_engine_fails_before_transaction(): void {
+		$form = $this->make_form( array( 'legal_basis' => 'contract' ) );
+		$this->mock_public_transients( $form );
+		Functions\when( 'wp_verify_nonce' )->justReturn( true );
+		$this->encryption->shouldReceive( 'is_available' )->andReturn( true );
+		$wpdb = $GLOBALS['wpdb'];
+		$wpdb->shouldReceive( 'get_row' )
+			->with( Mockery::on( static fn ( string $sql ): bool => str_contains( $sql, 'SHOW TABLE STATUS' ) ), ARRAY_A )
+			->once()
+			->andReturn( array( 'Name' => 'wp_dsgvo_forms' ) );
+		$wpdb->shouldNotReceive( 'query' );
+		$wpdb->shouldNotReceive( 'insert' );
+		$this->captcha->shouldNotReceive( 'verify' );
+		$this->validator->shouldNotReceive( 'validate' );
+
+		$result = $this->endpoint->handle_submission( $this->make_request( array(
+			'form_id'  => 1,
+			'_wpnonce' => 'valid',
+			'fields'   => array( 'name' => 'Test' ),
+		) ) );
+
+		$this->assertInstanceOf( \WP_Error::class, $result );
+		$this->assertSame( 'form_preflight_failed', $result->get_error_code() );
+		$this->assertSame( 503, $result->get_error_data()['status'] );
+	}
+
+	/**
+	 * @test
+	 * A missing locked form row becomes a not-found WP_Error and rolls back the preflight transaction.
+	 */
+	public function test_preflight_locked_form_row_missing_returns_404(): void {
+		$form = $this->make_form( array( 'legal_basis' => 'contract' ) );
+		$this->mock_public_transients( $form );
+		Functions\when( 'wp_verify_nonce' )->justReturn( true );
+		$this->mock_transactional_row_reads( $form, null, array(), null, static fn ( array $row ) => null );
+		$this->encryption->shouldReceive( 'is_available' )->andReturn( true );
+		$this->captcha->shouldNotReceive( 'verify' );
+		$this->validator->shouldNotReceive( 'validate' );
+		$this->encryption->shouldNotReceive( 'encrypt_submission_versioned' );
+		$wpdb = $GLOBALS['wpdb'];
+		$wpdb->shouldReceive( 'query' )->once()->with( 'START TRANSACTION' )->andReturn( 1 );
+		$wpdb->shouldReceive( 'query' )->once()->with( 'ROLLBACK' )->andReturn( 1 );
+		$wpdb->shouldNotReceive( 'insert' );
+
+		$result = $this->endpoint->handle_submission( $this->make_request( array(
+			'form_id'  => 1,
+			'_wpnonce' => 'valid',
+			'fields'   => array( 'name' => 'Test' ),
+		) ) );
+
+		$this->assertInstanceOf( \WP_Error::class, $result );
+		$this->assertSame( 'form_not_found', $result->get_error_code() );
+		$this->assertSame( 404, $result->get_error_data()['status'] );
+	}
+
+	/**
+	 * @test
+	 * Failure to commit the short form preflight transaction rolls it back and blocks later work.
+	 */
+	public function test_preflight_commit_failure_rolls_back_and_returns_503(): void {
+		$form = $this->make_form( array( 'legal_basis' => 'contract' ) );
+		$this->mock_public_transients( $form );
+		Functions\when( 'wp_verify_nonce' )->justReturn( true );
+		$this->mock_transactional_row_reads( $form );
+		$this->encryption->shouldReceive( 'is_available' )->andReturn( true );
+		$this->captcha->shouldNotReceive( 'verify' );
+		$this->validator->shouldNotReceive( 'validate' );
+		$this->encryption->shouldNotReceive( 'encrypt_submission_versioned' );
+		$wpdb = $GLOBALS['wpdb'];
+		$wpdb->shouldReceive( 'query' )->once()->with( 'START TRANSACTION' )->andReturn( 1 );
+		$wpdb->shouldReceive( 'query' )->once()->with( 'COMMIT' )->andReturn( false );
+		$wpdb->shouldReceive( 'query' )->once()->with( 'ROLLBACK' )->andReturn( 1 );
+		$wpdb->shouldNotReceive( 'insert' );
+
+		$result = $this->endpoint->handle_submission( $this->make_request( array(
+			'form_id'  => 1,
+			'_wpnonce' => 'valid',
+			'fields'   => array( 'name' => 'Test' ),
+		) ) );
+
+		$this->assertInstanceOf( \WP_Error::class, $result );
+		$this->assertSame( 'form_preflight_failed', $result->get_error_code() );
+		$this->assertSame( 503, $result->get_error_data()['status'] );
+	}
+
+	/**
+	 * @test
+	 * A locked-form WP_Error is rolled back and returned before CAPTCHA, validation, or storage.
+	 */
+	public function test_preflight_non_array_lock_error_is_normalized_to_not_found(): void {
+		$form = $this->make_form( array( 'legal_basis' => 'contract' ) );
+		$this->mock_public_transients( $form );
+		Functions\when( 'wp_verify_nonce' )->justReturn( true );
+		$this->mock_transactional_row_reads(
+			$form,
+			null,
+			array(),
+			null,
+			static fn ( array $row ): \WP_Error => new \WP_Error( 'locked_form_unavailable', 'fixture lock failure', array( 'status' => 404 ) )
+		);
+		$this->encryption->shouldReceive( 'is_available' )->andReturn( true );
+		$this->captcha->shouldNotReceive( 'verify' );
+		$this->validator->shouldNotReceive( 'validate' );
+		$this->encryption->shouldNotReceive( 'encrypt_submission_versioned' );
+		$this->notification->shouldNotReceive( 'notify' );
+		$this->file_handler->shouldNotReceive( 'handle_upload' );
+		$this->ip_resolver->shouldNotReceive( 'resolve' );
+		$this->key_manager->shouldNotReceive( 'calculate_rate_limit_hash' );
+		$wpdb = $GLOBALS['wpdb'];
+		$wpdb->shouldReceive( 'query' )->once()->with( 'START TRANSACTION' )->andReturn( 1 );
+		$wpdb->shouldReceive( 'query' )->once()->with( 'ROLLBACK' )->andReturn( 1 );
+		$wpdb->shouldNotReceive( 'insert' );
+
+		$result = $this->endpoint->handle_submission( $this->make_request( array(
+			'form_id'  => 1,
+			'_wpnonce' => 'valid',
+			'fields'   => array( 'name' => 'Test' ),
+		) ) );
+
+		$this->assertInstanceOf( \WP_Error::class, $result );
+		$this->assertSame( 'form_not_found', $result->get_error_code() );
+		$this->assertSame( 404, $result->get_error_data()['status'] );
+	}
+
+	/**
+	 * @test
+	 * An exception while locking the form fails closed and rolls back the preflight transaction.
+	 */
+	public function test_preflight_wpdb_lock_exception_rolls_back_and_returns_503(): void {
+		$form = $this->make_form( array( 'legal_basis' => 'contract' ) );
+		$this->mock_public_transients( $form );
+		Functions\when( 'wp_verify_nonce' )->justReturn( true );
+		$this->mock_transactional_row_reads( $form );
+		$GLOBALS['wpdb']->shouldReceive( 'get_row' )
+			->with( Mockery::on( static fn ( string $sql ): bool => str_contains( $sql, 'FOR UPDATE' ) ), ARRAY_A )
+			->once()
+			->andThrow( new \RuntimeException( 'database locked read failed' ) );
+		$this->encryption->shouldReceive( 'is_available' )->andReturn( true );
+		$this->captcha->shouldNotReceive( 'verify' );
+		$this->validator->shouldNotReceive( 'validate' );
+		$this->encryption->shouldNotReceive( 'encrypt_submission_versioned' );
+		$this->ip_resolver->shouldNotReceive( 'resolve' );
+		$wpdb = $GLOBALS['wpdb'];
+		$wpdb->shouldReceive( 'query' )->once()->with( 'START TRANSACTION' )->andReturn( 1 );
+		$wpdb->shouldReceive( 'query' )->once()->with( 'ROLLBACK' )->andReturn( 1 );
+		$wpdb->shouldNotReceive( 'insert' );
+
+		$result = $this->endpoint->handle_submission( $this->make_request( array(
+			'form_id'  => 1,
+			'_wpnonce' => 'valid',
+			'fields'   => array( 'name' => 'Test' ),
+		) ) );
+
+		$this->assertInstanceOf( \WP_Error::class, $result );
+		$this->assertSame( 'form_preflight_failed', $result->get_error_code() );
+		$this->assertSame( 503, $result->get_error_data()['status'] );
 	}
 
 	/**
@@ -1036,19 +1670,6 @@ class SubmitEndpointTest extends TestCase {
 	 * @privacy-relevant Art. 7 Abs. 1 DSGVO — consent_version_id links submission to exact consent text
 	 */
 	public function test_consent_submission_stores_consent_version_id(): void {
-		$form = $this->make_form( [
-			'legal_basis' => 'consent',
-		] );
-
-		$this->mock_public_transients( $form );
-		Functions\when( 'wp_verify_nonce' )->justReturn( true );
-		Functions\when( 'current_time' )->justReturn( '2026-04-17 12:00:00' );
-		Functions\when( 'is_email' )->justReturn( false );
-
-		$wpdb = $GLOBALS['wpdb'];
-		$wpdb->shouldReceive( 'get_results' )->andReturn( [] );
-
-		// ConsentVersion::find returns row with id=77; transaction reads are also exercised.
 		$consent_row = [
 			'id'                 => '77',
 			'form_id'            => '1',
@@ -1059,27 +1680,25 @@ class SubmitEndpointTest extends TestCase {
 			'valid_from'         => '2026-04-01 00:00:00',
 			'created_at'         => '2026-04-01 00:00:00',
 		];
-		$this->mock_transactional_row_reads( $form, $consent_row );
+		$consent_lookups = 0;
+		$consent_provider = static function ( string $query ) use ( &$consent_lookups, $consent_row ): array {
+			++$consent_lookups;
+			return $consent_row;
+		};
+		$form = $this->setup_successful_flow(
+			array( 'legal_basis' => 'consent', 'consent_version' => 3 ),
+			array(),
+			null,
+			null,
+			null,
+			$consent_provider,
+			str_repeat( 'd', 64 )
+		);
 
-		$this->validator->shouldReceive( 'validate' )->andReturn( [
-			'sanitized' => [ 'name' => 'Test' ],
-			'errors'    => [],
-		] );
-
-		$this->encryption->shouldReceive( 'is_available' )->andReturn( true );
-		$this->encryption->shouldReceive( 'encrypt_submission_versioned' )->andReturn( [
-			'encrypted_data' => 'enc-data',
-			'iv'             => 'enc-iv',
-			'auth_tag'       => 'enc-tag',
-			'crypto_version' => 1,
-			'crypto_mac'     => str_repeat( 'd', 64 ),
-		] );
-		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )->andReturn( null );
+		$wpdb          = $GLOBALS['wpdb'];
+		$captured_data = null;
 
 		// Capture final update data to verify consent_version_id is stored.
-		$captured_data = null;
-		$wpdb->insert_id = 42;
-		$wpdb->shouldReceive( 'insert' )->andReturn( 1 );
 		$wpdb->shouldReceive( 'update' )->andReturnUsing(
 			function ( string $table, array $data ) use ( &$captured_data ) {
 				if ( str_contains( $table, 'submissions' ) ) {
@@ -1088,7 +1707,6 @@ class SubmitEndpointTest extends TestCase {
 				return 1;
 			}
 		);
-		$wpdb->shouldReceive( 'query' )->andReturn( true );
 
 		$this->notification->shouldReceive( 'notify' )->once();
 
@@ -1106,7 +1724,12 @@ class SubmitEndpointTest extends TestCase {
 		$this->assertSame( 201, $result->get_status() );
 		$this->assertNotNull( $captured_data, 'Final submission update data must be captured.' );
 		$this->assertSame( 77, $captured_data['consent_version_id'] ?? null );
+		$this->assertSame( 3, $captured_data['consent_text_version'] ?? null );
+		$this->assertSame( '2026-04-17 12:00:00', $captured_data['consent_timestamp'] ?? null );
+		$this->assertSame( 'de_DE', $captured_data['consent_locale'] ?? null );
 		$this->assertSame( str_repeat( 'd', 64 ), $captured_data['crypto_mac'] ?? null );
+		$this->assertArrayNotHasKey( 'ip_address', $captured_data );
+		$this->assertSame( 2, $consent_lookups, 'ConsentVersion is revalidated in preflight and the storage transaction.' );
 	}
 
 	/**
@@ -1286,36 +1909,36 @@ class SubmitEndpointTest extends TestCase {
 	 * @privacy-relevant ARCH-v104-03 — Contract basis stores NO consent metadata in submission.
 	 */
 	public function test_contract_basis_stores_no_consent_metadata_in_submission(): void {
-		$form = $this->make_form( [ 'legal_basis' => 'contract' ] );
+		$consent_row_reads = 0;
+		$consent_provider = static function ( string $query ) use ( &$consent_row_reads ): array {
+			++$consent_row_reads;
+			return array();
+		};
+		$form = $this->setup_successful_flow(
+			array( 'legal_basis' => 'contract' ),
+			array(),
+			null,
+			null,
+			null,
+			$consent_provider,
+			str_repeat( 'e', 64 )
+		);
+		$rate_reads = array();
+		Functions\when( 'get_transient' )->alias(
+			static function ( string $key ) use ( $form, &$rate_reads ) {
+				if ( str_starts_with( $key, 'dsgvo_form_' ) ) {
+					return $form;
+				}
+				$rate_reads[] = $key;
+				return 0;
+			}
+		);
+		Functions\expect( 'set_transient' )->never();
+		$this->ip_resolver->shouldNotReceive( 'resolve' );
+		$this->key_manager->shouldNotReceive( 'calculate_rate_limit_hash' );
 
-		$this->mock_public_transients( $form );
-		Functions\when( 'wp_verify_nonce' )->justReturn( true );
-		Functions\when( 'current_time' )->justReturn( '2026-04-17 12:00:00' );
-		Functions\when( 'is_email' )->justReturn( false );
-
-		$wpdb = $GLOBALS['wpdb'];
-		$wpdb->shouldReceive( 'get_results' )->andReturn( [] );
-		$this->mock_transactional_row_reads( $form );
-
-		$this->validator->shouldReceive( 'validate' )->andReturn( [
-			'sanitized' => [ 'name' => 'Test' ],
-			'errors'    => [],
-		] );
-
-		$this->encryption->shouldReceive( 'is_available' )->andReturn( true );
-		$this->encryption->shouldReceive( 'encrypt_submission_versioned' )->andReturn( [
-			'encrypted_data' => 'enc-data',
-			'iv'             => 'enc-iv',
-			'auth_tag'       => 'enc-tag',
-			'crypto_version' => 1,
-			'crypto_mac'     => str_repeat( 'e', 64 ),
-		] );
-		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )->andReturn( null );
-
-		// Capture final update data to verify no consent metadata.
+		$wpdb          = $GLOBALS['wpdb'];
 		$captured_data = null;
-		$wpdb->insert_id = 42;
-		$wpdb->shouldReceive( 'insert' )->andReturn( 1 );
 		$wpdb->shouldReceive( 'update' )->andReturnUsing(
 			function ( string $table, array $data ) use ( &$captured_data ) {
 				if ( str_contains( $table, 'submissions' ) ) {
@@ -1324,13 +1947,13 @@ class SubmitEndpointTest extends TestCase {
 				return 1;
 			}
 		);
-		$wpdb->shouldReceive( 'query' )->andReturn( true );
-
-		$this->notification->shouldReceive( 'notify' )->once();
 
 		$request = $this->make_request( [
 			'form_id'  => 1,
 			'_wpnonce' => 'valid',
+			'consent_given' => true,
+			'consent_locale' => 'de_DE',
+			'consent_version_id' => 77,
 			'fields'   => [ 'name' => 'Test' ],
 		] );
 		$result = $this->endpoint->handle_submission( $request );
@@ -1339,6 +1962,9 @@ class SubmitEndpointTest extends TestCase {
 		$this->assertSame( 201, $result->get_status() );
 		$this->assertNotNull( $captured_data, 'Final submission update data must be captured.' );
 		$this->assertSame( str_repeat( 'e', 64 ), $captured_data['crypto_mac'] ?? null );
+		$this->assertArrayNotHasKey( 'ip_address', $captured_data );
+		$this->assertSame( array(), $rate_reads, 'Contract basis must not read a rate-limit transient.' );
+		$this->assertSame( 0, $consent_row_reads, 'Contract basis must not look up a ConsentVersion even when consent fields are supplied.' );
 
 		// ARCH-v104-03: Defense-in-depth — no consent metadata for contract basis.
 		// Submission::to_db_array() only includes these keys when non-null.
@@ -1346,6 +1972,45 @@ class SubmitEndpointTest extends TestCase {
 		$this->assertArrayNotHasKey( 'consent_version_id', $captured_data );
 		$this->assertArrayNotHasKey( 'consent_timestamp', $captured_data );
 		$this->assertArrayNotHasKey( 'consent_locale', $captured_data );
+	}
+
+	/**
+	 * @test
+	 * @security-relevant SEC-ENC-13/14 — A validated email is persisted only as its blind lookup hash.
+	 */
+	public function test_validated_email_persists_lookup_hash_not_plaintext(): void {
+		$form = $this->setup_successful_flow(
+			array( 'legal_basis' => 'contract' ),
+			array(),
+			null,
+			null,
+			null,
+			null,
+			null,
+			array( 'email' => 'test@example.com' ),
+			'email-lookup-hash'
+		);
+		$wpdb          = $GLOBALS['wpdb'];
+		$captured_data = null;
+		$wpdb->shouldReceive( 'update' )->andReturnUsing(
+			function ( string $table, array $data ) use ( &$captured_data ) {
+				if ( str_contains( $table, 'submissions' ) ) {
+					$captured_data = $data;
+				}
+				return 1;
+			}
+		);
+
+		$result = $this->endpoint->handle_submission( $this->make_request( array(
+			'form_id'  => 1,
+			'_wpnonce' => 'valid',
+			'fields'   => array( 'email' => 'test@example.com' ),
+		) ) );
+
+		$this->assertInstanceOf( \WP_REST_Response::class, $result );
+		$this->assertSame( 'email-lookup-hash', $captured_data['email_lookup_hash'] ?? null );
+		$this->assertArrayNotHasKey( 'email', $captured_data );
+		$this->assertArrayNotHasKey( 'ip_address', $captured_data );
 	}
 
 	// ──────────────────────────────────────────────────
@@ -1396,6 +2061,51 @@ class SubmitEndpointTest extends TestCase {
 		$result = $method->invoke( $this->endpoint, 1 );
 
 		$this->assertSame( array( 'key' => $rate_key, 'count' => 2 ), $result );
+	}
+
+	/**
+	 * @test
+	 * An IP-HMAC key derivation exception maps to rate_limit_unavailable before counter access.
+	 */
+	public function test_rate_limit_hmac_derivation_failure_fails_closed(): void {
+		$this->ip_resolver->shouldReceive( 'resolve' )->once()->andReturn( '198.51.100.22' );
+		$this->key_manager->shouldReceive( 'calculate_rate_limit_hash' )
+			->once()
+			->with( 7, '198.51.100.22' )
+			->andThrow( new \RuntimeException( 'rate key unavailable' ) );
+		Functions\expect( 'get_transient' )->never();
+		$method = new \ReflectionMethod( SubmitEndpoint::class, 'check_rate_limit' );
+		$result = $method->invoke( $this->endpoint, 7 );
+
+		$this->assertInstanceOf( \WP_Error::class, $result );
+		$this->assertSame( 'rate_limit_unavailable', $result->get_error_code() );
+		$this->assertSame( 503, $result->get_error_data()['status'] );
+	}
+
+	/**
+	 * @test
+	 * A missing HMAC-keyed counter begins at zero.
+	 */
+	public function test_rate_limit_missing_counter_starts_at_zero(): void {
+		$this->ip_resolver->shouldReceive( 'resolve' )->once()->andReturn( '198.51.100.23' );
+		$this->key_manager->shouldReceive( 'calculate_rate_limit_hash' )->once()->with( 7, '198.51.100.23' )->andReturn( str_repeat( 'c', 64 ) );
+		Functions\when( 'get_transient' )->justReturn( false );
+		$method = new \ReflectionMethod( SubmitEndpoint::class, 'check_rate_limit' );
+
+		$this->assertSame( array( 'key' => 'dsgvo_rate_' . str_repeat( 'c', 64 ), 'count' => 0 ), $method->invoke( $this->endpoint, 7 ) );
+	}
+
+	/**
+	 * @test
+	 * Digit-only transient strings are accepted as valid rate counters.
+	 */
+	public function test_rate_limit_accepts_digit_string_counter(): void {
+		$this->ip_resolver->shouldReceive( 'resolve' )->once()->andReturn( '198.51.100.24' );
+		$this->key_manager->shouldReceive( 'calculate_rate_limit_hash' )->once()->with( 7, '198.51.100.24' )->andReturn( str_repeat( 'd', 64 ) );
+		Functions\when( 'get_transient' )->justReturn( '4' );
+		$method = new \ReflectionMethod( SubmitEndpoint::class, 'check_rate_limit' );
+
+		$this->assertSame( array( 'key' => 'dsgvo_rate_' . str_repeat( 'd', 64 ), 'count' => 4 ), $method->invoke( $this->endpoint, 7 ) );
 	}
 
 	/**

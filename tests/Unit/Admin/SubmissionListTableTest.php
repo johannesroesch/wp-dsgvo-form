@@ -14,6 +14,7 @@ namespace WpDsgvoForm\Tests\Unit\Admin;
 
 use WpDsgvoForm\Admin\SubmissionListTable;
 use WpDsgvoForm\Api\SubmissionDeleter;
+use WpDsgvoForm\Audit\AuditException;
 use WpDsgvoForm\Audit\AuditLogger;
 use WpDsgvoForm\Models\Submission;
 use WpDsgvoForm\Tests\TestCase;
@@ -62,7 +63,7 @@ class SubmissionListTableTest extends TestCase {
 				},
 			]
 		);
-	}
+		}
 
 	protected function tearDown(): void {
 		unset( $GLOBALS['wpdb'] );
@@ -184,6 +185,7 @@ class SubmissionListTableTest extends TestCase {
 		$status_output = $this->invoke_column( $table, 'column_is_read', $submission );
 		$form_output   = $this->invoke_column( $table, 'column_form_title', $submission );
 		$date_output   = $this->invoke_column( $table, 'column_submitted_at', $submission );
+		$expiry_output = $this->invoke_column( $table, 'column_expires_at', $submission );
 
 		$this->assertStringContainsString( '#42', $id_output );
 		$this->assertStringNotContainsString( 'action=view', $id_output );
@@ -191,8 +193,9 @@ class SubmissionListTableTest extends TestCase {
 		$this->assertStringContainsString( 'Löschung ausstehend', $status_output );
 		$this->assertSame( '&mdash;', $form_output );
 		$this->assertSame( '&mdash;', $date_output );
-		$this->assertStringNotContainsString( 'private@example.test', $id_output . $status_output . $form_output . $date_output );
-		$this->assertStringNotContainsString( 'secret-encrypted-payload', $id_output . $status_output . $form_output . $date_output );
+		$this->assertStringContainsString( 'Kein Ablauf', $expiry_output );
+		$this->assertStringNotContainsString( 'private@example.test', $id_output . $status_output . $form_output . $date_output . $expiry_output );
+		$this->assertStringNotContainsString( 'secret-encrypted-payload', $id_output . $status_output . $form_output . $date_output . $expiry_output );
 	}
 
 	/**
@@ -215,6 +218,7 @@ class SubmissionListTableTest extends TestCase {
 		$status_output = $this->invoke_column( $table, 'column_is_read', $submission );
 		$form_output   = $this->invoke_column( $table, 'column_form_title', $submission );
 		$date_output   = $this->invoke_column( $table, 'column_submitted_at', $submission );
+		$expiry_output = $this->invoke_column( $table, 'column_expires_at', $submission );
 
 		$this->assertStringContainsString( '#42', $id_output );
 		$this->assertStringNotContainsString( 'action=view', $id_output );
@@ -222,8 +226,9 @@ class SubmissionListTableTest extends TestCase {
 		$this->assertStringContainsString( 'Löschung ausstehend', $status_output );
 		$this->assertSame( '&mdash;', $form_output );
 		$this->assertSame( '&mdash;', $date_output );
-		$this->assertStringNotContainsString( 'private@example.test', $id_output . $status_output . $form_output . $date_output );
-		$this->assertStringNotContainsString( 'secret-encrypted-payload', $id_output . $status_output . $form_output . $date_output );
+		$this->assertStringContainsString( 'Kein Ablauf', $expiry_output );
+		$this->assertStringNotContainsString( 'private@example.test', $id_output . $status_output . $form_output . $date_output . $expiry_output );
+		$this->assertStringNotContainsString( 'secret-encrypted-payload', $id_output . $status_output . $form_output . $date_output . $expiry_output );
 	}
 
 	/**
@@ -246,6 +251,132 @@ class SubmissionListTableTest extends TestCase {
 		$this->assertStringContainsString( 'Löschung ausstehend', $status_output );
 		$this->assertStringNotContainsString( 'private@example.test', $id_output . $status_output );
 		$this->assertStringNotContainsString( 'secret-encrypted-payload', $id_output . $status_output );
+	}
+
+	/**
+	 * @test
+	 * Nonpending row IDs retain the normal view action.
+	 */
+	public function test_nonpending_id_column_keeps_view_link(): void {
+		$table      = $this->create_table();
+		$submission = $this->make_pending_submission(
+			array( 'deletion_pending' => false, 'form_deletion_pending' => false )
+		);
+		Functions\when( 'current_user_can' )->justReturn( false );
+		Functions\when( 'admin_url' )->alias( static fn ( string $path ): string => 'https://example.test/wp-admin/' . $path );
+		Functions\when( 'esc_url' )->returnArg();
+
+		$output = $this->invoke_column( $table, 'column_id', $submission );
+
+		$this->assertStringContainsString( 'action=view&submission_id=42', $output );
+		$this->assertStringContainsString( 'Anzeigen', $output );
+		$this->assertStringNotContainsString( 'action=delete', $output );
+	}
+
+	/**
+	 * @test
+	 * The filtered admin list queries pending metadata only; encrypted payload columns are never selected.
+	 */
+	public function test_filtered_admin_pending_list_uses_metadata_only_queries(): void {
+		$table = $this->create_table();
+		$filter = new \ReflectionProperty( SubmissionListTable::class, 'filter_form_id' );
+		$filter->setAccessible( true );
+		$filter->setValue( $table, 10 );
+		$_REQUEST = array();
+		Functions\when( 'user_can' )->justReturn( true );
+		Functions\when( 'current_user_can' )->justReturn( true );
+		Functions\when( 'get_current_user_id' )->justReturn( 7 );
+
+		$wpdb = $this->wpdb;
+		$wpdb->shouldReceive( 'prepare' )->andReturnUsing( static fn ( string $sql, ...$args ): string => $sql );
+		$wpdb->shouldReceive( 'get_var' )->once()->andReturnUsing(
+			function ( string $sql ): string {
+				$this->assertStringContainsString( 'COUNT(*)', $sql );
+				$this->assertStringContainsString( 's.deletion_pending', $sql );
+				$this->assertStringContainsString( 'f.deletion_pending', $sql );
+				return '1';
+			}
+		);
+		$wpdb->shouldReceive( 'get_results' )->once()->andReturnUsing(
+			function ( string $sql ): array {
+				$this->assertStringContainsString( 's.deletion_pending', $sql );
+				$this->assertStringContainsString( 'f.deletion_pending', $sql );
+				$this->assertStringContainsString( 'form_deletion_pending', $sql );
+				$this->assertStringNotContainsString( 'encrypted_data', $sql );
+				$this->assertStringNotContainsString( 'auth_tag', $sql );
+				$this->assertStringNotContainsString( 'private@example.test', $sql );
+				return array(
+					array(
+						'id' => '42', 'form_id' => '10', 'is_restricted' => '0',
+						'deletion_pending' => '1', 'form_deletion_pending' => '0',
+						'processed_by' => null, 'processed_at' => null,
+					)
+				);
+			}
+		);
+
+		$table->prepare_items();
+
+		$this->assertCount( 1, $table->items );
+		$this->assertTrue( $table->items[0]->deletion_pending );
+		$this->assertFalse( $table->items[0]->form_deletion_pending );
+	}
+
+	/**
+	 * @test
+	 * The all-forms admin path also uses pending-aware metadata-only list and count queries.
+	 */
+	public function test_all_forms_admin_pending_list_uses_metadata_only_queries(): void {
+		$table = $this->create_table();
+		$_REQUEST = array();
+		Functions\when( 'user_can' )->justReturn( true );
+		Functions\when( 'current_user_can' )->justReturn( true );
+		Functions\when( 'get_current_user_id' )->justReturn( 7 );
+		Functions\when( 'get_transient' )->justReturn( false );
+		Functions\when( 'set_transient' )->justReturn( true );
+
+		$forms = array(
+			array( 'id' => '10', 'title' => 'Form A', 'slug' => 'form-a', 'deletion_pending' => '0', 'crypto_version' => '0', 'crypto_mac' => null ),
+			array( 'id' => '11', 'title' => 'Form B', 'slug' => 'form-b', 'deletion_pending' => '0', 'crypto_version' => '0', 'crypto_mac' => null ),
+		);
+		$list_row_calls = 0;
+		$wpdb = $this->wpdb;
+		$wpdb->shouldReceive( 'prepare' )->andReturnUsing( static fn ( string $sql, ...$args ): string => $sql );
+		$wpdb->shouldReceive( 'get_results' )->times( 3 )->andReturnUsing(
+			function ( string $sql ) use ( $forms, &$list_row_calls ): array {
+				if ( str_contains( $sql, 'dsgvo_forms' ) && ! str_contains( $sql, 'dsgvo_submissions' ) ) {
+					return $forms;
+				}
+				++$list_row_calls;
+				$this->assertStringContainsString( 's.deletion_pending', $sql );
+				$this->assertStringContainsString( 'f.deletion_pending', $sql );
+				$this->assertStringContainsString( 'form_deletion_pending', $sql );
+				$this->assertStringNotContainsString( 'encrypted_data', $sql );
+				$this->assertStringNotContainsString( 'auth_tag', $sql );
+				return array(
+					array(
+						'id' => (string) ( 40 + $list_row_calls ), 'form_id' => (string) ( 9 + $list_row_calls ),
+						'is_restricted' => '0', 'deletion_pending' => '1',
+						'form_deletion_pending' => 0, 'crypto_version' => 0, 'crypto_mac' => 'header-mac',
+					)
+				);
+			}
+		);
+		$wpdb->shouldReceive( 'get_var' )->twice()->andReturnUsing(
+			function ( string $sql ): string {
+				$this->assertStringContainsString( 'COUNT(*)', $sql );
+				$this->assertStringContainsString( 's.deletion_pending', $sql );
+				$this->assertStringContainsString( 'f.deletion_pending', $sql );
+				return '1';
+			}
+		);
+
+		$table->prepare_items();
+
+		$this->assertSame( 2, $list_row_calls );
+		$this->assertCount( 2, $table->items );
+		$this->assertTrue( $table->items[0]->deletion_pending );
+		$this->assertTrue( $table->items[1]->deletion_pending );
 	}
 
 	/**
@@ -399,6 +530,89 @@ class SubmissionListTableTest extends TestCase {
 		$this->invoke_process_bulk_action( $table );
 	}
 
+	/**
+	 * @test
+	 * Pending retry is available for a delete-capable actor only while the child is pending and the form is not.
+	 */
+	public function test_bulk_delete_retries_child_pending_row_with_retry_audit(): void {
+		$table = $this->create_table();
+		$this->setup_bulk_delete( array( 42 ) );
+		$state = $this->access_state( 10, false, true, false );
+		$this->wpdb->shouldReceive( 'prepare' )->twice()->andReturn( 'STATE' );
+		$this->wpdb->shouldReceive( 'get_row' )->twice()->with( 'STATE', ARRAY_A )->andReturn( $state, $state );
+		$this->audit_logger->shouldReceive( 'require_log' )->once()->with( 7, 'deletion_retry', 42, 10 )->andReturnNull();
+		$this->deleter->shouldReceive( 'delete' )->once()->with( 42 )->andReturn( true );
+
+		$this->invoke_process_bulk_action( $table );
+	}
+
+	/**
+	 * @test
+	 * A pending parent form cannot be retried by presenting a child-pending delete action.
+	 */
+	public function test_bulk_delete_does_not_retry_pending_parent_form(): void {
+		$table = $this->create_table();
+		$this->setup_bulk_delete( array( 42 ) );
+		$state = $this->access_state( 10, false, false, true );
+		$this->wpdb->shouldReceive( 'prepare' )->twice()->andReturn( 'STATE' );
+		$this->wpdb->shouldReceive( 'get_row' )->twice()->with( 'STATE', ARRAY_A )->andReturn( $state, $state );
+		$this->audit_logger->shouldNotReceive( 'require_log' );
+		$this->deleter->shouldNotReceive( 'delete' );
+
+		$this->invoke_process_bulk_action( $table );
+	}
+
+	/**
+	 * @test
+	 * A required audit failure prevents the coordinator retry/deletion call.
+	 */
+	public function test_bulk_delete_audit_failure_stops_before_deleter(): void {
+		$table = $this->create_table();
+		$this->setup_bulk_delete( array( 42 ) );
+		$this->wpdb->shouldReceive( 'prepare' )->once()->andReturn( 'STATE' );
+		$this->wpdb->shouldReceive( 'get_row' )->once()->with( 'STATE', ARRAY_A )->andReturn( $this->access_state( 10 ) );
+		$this->audit_logger->shouldReceive( 'require_log' )
+			->once()->with( 7, 'delete_intent', 42, 10 )->andThrow( new AuditException( 'audit unavailable' ) );
+		$this->deleter->shouldNotReceive( 'delete' );
+		$notice = null;
+		Functions\when( 'add_settings_error' )->alias(
+			static function ( string $setting, string $code, string $message, string $type ) use ( &$notice ): void {
+				$notice = array( $code, $message, $type );
+			}
+		);
+
+		$this->invoke_process_bulk_action( $table );
+
+		$this->assertSame( 'submission_audit_failed', $notice[0] );
+		$this->assertSame( 'error', $notice[2] );
+	}
+
+	/**
+	 * @test
+	 * Coordinator failure reports an error, never a successful delete state.
+	 */
+	public function test_bulk_delete_deleter_failure_reports_only_error(): void {
+		$table = $this->create_table();
+		$this->setup_bulk_delete( array( 42 ) );
+		$this->wpdb->shouldReceive( 'prepare' )->once()->andReturn( 'STATE' );
+		$this->wpdb->shouldReceive( 'get_row' )->once()->with( 'STATE', ARRAY_A )->andReturn( $this->access_state( 10 ) );
+		$this->audit_logger->shouldReceive( 'require_log' )->once()->with( 7, 'delete_intent', 42, 10 )->andReturnNull();
+		$this->deleter->shouldReceive( 'delete' )->once()->with( 42 )->andReturn( false );
+		$notice = null;
+		Functions\when( 'add_settings_error' )->alias(
+			static function ( string $setting, string $code, string $message, string $type ) use ( &$notice ): void {
+				$notice = array( $code, $message, $type );
+			}
+		);
+
+		$this->invoke_process_bulk_action( $table );
+
+		$this->assertSame( 'submission_delete_failed', $notice[0] );
+		$this->assertSame( 'error', $notice[2] );
+		$this->assertSame( 'Eine Einsendung konnte nicht geloescht werden.', $notice[1] );
+		$this->assertNotSame( 'submission_deleted', $notice[0] );
+	}
+
 	// ------------------------------------------------------------------
 	// Bulk delete skips submission ID 0
 	// ------------------------------------------------------------------
@@ -444,6 +658,60 @@ class SubmissionListTableTest extends TestCase {
 		$this->invoke_process_bulk_action( $table );
 
 		$this->assertTrue( true );
+	}
+
+	/**
+	 * @test
+	 * A parent pending transition between authorization and update prevents bulk mark-read mutation.
+	 */
+	public function test_bulk_mark_read_rechecks_parent_pending_state_before_update(): void {
+		$table = $this->create_table();
+		$_REQUEST['action'] = 'mark_read';
+		$_POST['submission_ids'] = array( '42' );
+		Functions\when( 'check_admin_referer' )->justReturn( 1 );
+		Functions\when( 'get_current_user_id' )->justReturn( 7 );
+		Functions\when( 'user_can' )->justReturn( true );
+		Functions\when( 'current_user_can' )->justReturn( true );
+		$this->wpdb->shouldReceive( 'prepare' )->twice()->andReturn( 'STATE' );
+		$this->wpdb->shouldReceive( 'get_row' )->twice()->with( 'STATE', ARRAY_A )->andReturn(
+			$this->access_state( 10 ),
+			$this->access_state( 10, false, false, true )
+		);
+		$this->audit_logger->shouldNotReceive( 'require_log' );
+		$this->wpdb->shouldNotReceive( 'query' );
+		$this->deleter->shouldNotReceive( 'delete' );
+
+		$this->invoke_process_bulk_action( $table );
+	}
+
+	/**
+	 * @test
+	 * A mark-read audit exception prevents the joined is_read update.
+	 */
+	public function test_bulk_mark_read_audit_failure_does_not_mutate_read_state(): void {
+		$table = $this->create_table();
+		$_REQUEST['action'] = 'mark_read';
+		$_POST['submission_ids'] = array( '42' );
+		Functions\when( 'check_admin_referer' )->justReturn( 1 );
+		Functions\when( 'get_current_user_id' )->justReturn( 7 );
+		Functions\when( 'user_can' )->justReturn( true );
+		Functions\when( 'current_user_can' )->justReturn( true );
+		$this->wpdb->shouldReceive( 'prepare' )->twice()->andReturn( 'STATE' );
+		$this->wpdb->shouldReceive( 'get_row' )->twice()->with( 'STATE', ARRAY_A )->andReturn( $this->access_state( 10 ), $this->access_state( 10 ) );
+		$this->audit_logger->shouldReceive( 'require_log' )
+			->once()->with( 7, 'view', 42, 10 )->andThrow( new AuditException( 'audit unavailable' ) );
+		$this->wpdb->shouldNotReceive( 'query' );
+		$notice = null;
+		Functions\when( 'add_settings_error' )->alias(
+			static function ( string $setting, string $code, string $message, string $type ) use ( &$notice ): void {
+				$notice = array( $code, $message, $type );
+			}
+		);
+
+		$this->invoke_process_bulk_action( $table );
+
+		$this->assertSame( 'submission_audit_failed', $notice[0] );
+		$this->assertSame( 'error', $notice[2] );
 	}
 
 	// ------------------------------------------------------------------

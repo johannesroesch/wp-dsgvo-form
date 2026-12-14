@@ -9,6 +9,7 @@ use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use Brain\Monkey\Functions;
 use WpDsgvoForm\Encryption\CryptoAuthenticator;
 use WpDsgvoForm\Encryption\CryptoContext;
+use WpDsgvoForm\Encryption\CryptoHeaderMigrationRequired;
 use WpDsgvoForm\Encryption\EncryptionService;
 use WpDsgvoForm\Encryption\KeyManager;
 use WpDsgvoForm\Tests\TestCase;
@@ -999,5 +1000,216 @@ class EncryptionServiceTest extends TestCase
 	public function test_get_key_manager_returns_injected_instance(): void
 	{
 		$this->assertSame( $this->key_manager, $this->service->get_key_manager() );
+	}
+
+	public function test_unbound_submission_encryption_is_disabled(): void
+	{
+		$this->expectExceptionMessage( 'Unbound submission encryption is disabled; reserve row IDs and use versioned encryption.' );
+		$this->service->encrypt_submission( array( 'email' => 'person@example.test' ), 'wrapper', 'iv' );
+	}
+
+	public function test_unbound_submission_decrypt_requires_authenticated_context(): void
+	{
+		$this->expectException( CryptoHeaderMigrationRequired::class );
+		$this->expectExceptionMessage( 'Authenticated submission MAC context is required before decryption.' );
+		$this->service->decrypt_submission( 'cipher', 'iv', 'tag', 'wrapper', 'iv', null );
+	}
+
+	public function test_authenticated_submission_context_delegates_to_versioned_decrypt(): void
+	{
+		$test_dek = $this->create_test_dek();
+		$data = array( 'email' => 'context@example.test', 'message' => 'Authenticated adapter path' );
+		$encrypted = $this->encrypt_test_submission( $data, $test_dek );
+		$context = array(
+			'form_id' => $test_dek['form_id'],
+			'submission_id' => 41,
+			'form_crypto_version' => $test_dek['crypto_version'],
+			'submission_crypto_version' => $encrypted['crypto_version'],
+			'form_crypto_mac' => $test_dek['crypto_mac'],
+			'submission_crypto_mac' => $encrypted['crypto_mac'],
+			'email_lookup_hash' => null,
+		);
+
+		$this->assertSame(
+			$data,
+			$this->service->decrypt_submission(
+				$encrypted['encrypted_data'],
+				$encrypted['iv'],
+				$encrypted['auth_tag'],
+				$test_dek['encrypted_dek'],
+				$test_dek['dek_iv'],
+				$context
+			)
+		);
+	}
+
+	public static function malformed_submission_contexts(): array
+	{
+		$valid = array(
+			'form_crypto_mac' => str_repeat( 'a', 64 ),
+			'submission_crypto_mac' => str_repeat( 'b', 64 ),
+			'form_id' => 7,
+			'submission_id' => 41,
+			'form_crypto_version' => 1,
+			'submission_crypto_version' => 1,
+			'email_lookup_hash' => null,
+		);
+		$missing_form_id = $valid;
+		unset( $missing_form_id['form_id'] );
+		$string_submission_id = $valid;
+		$string_submission_id['submission_id'] = '41';
+		$missing_lookup_hash = $valid;
+		unset( $missing_lookup_hash['email_lookup_hash'] );
+		$array_lookup_hash = $valid;
+		$array_lookup_hash['email_lookup_hash'] = array();
+
+		return array(
+			'missing form ID' => array( $missing_form_id ),
+			'submission ID wrong type' => array( $string_submission_id ),
+			'lookup hash absent' => array( $missing_lookup_hash ),
+			'lookup hash wrong type' => array( $array_lookup_hash ),
+		);
+	}
+
+	#[\PHPUnit\Framework\Attributes\DataProvider( 'malformed_submission_contexts' )]
+	public function test_unbound_submission_decrypt_rejects_malformed_authenticated_context( array $context ): void
+	{
+		$this->expectException( \RuntimeException::class );
+		$this->expectExceptionMessage( 'Submission authenticated decrypt context is malformed.' );
+		$this->service->decrypt_submission( 'cipher', 'iv', 'tag', 'wrapper', 'iv', $context );
+	}
+
+	public function test_unbound_file_encrypt_and_decrypt_are_disabled(): void
+	{
+		try {
+			$this->service->encrypt_file( 'secret', 'form-wrapper', 'form-iv' );
+			$this->fail( 'Unbound file encryption must stay disabled.' );
+		} catch ( \RuntimeException $exception ) {
+			$this->assertStringContainsString( 'Unbound file encryption is disabled', $exception->getMessage() );
+		}
+
+		$this->expectExceptionMessage( 'Unbound file decryption is disabled; verify the row MACs and use versioned decryption.' );
+		$this->service->decrypt_file( 'cipher', 'iv', 'tag', 'wrapped-key', 'form-wrapper', 'form-iv' );
+	}
+
+	public function test_versioned_writers_reject_legacy_crypto_versions(): void
+	{
+		$this->expectExceptionMessage( 'New submissions must use crypto version 1.' );
+		$this->service->encrypt_submission_versioned( array( 'email' => 'person@example.test' ), 'wrapper', 'iv', 7, 41, 1, str_repeat( 'a', 64 ), null, CryptoContext::LEGACY_VERSION );
+	}
+
+	public function test_explicit_kek_decrypt_roundtrips_v1_submission(): void
+	{
+		$test_dek = $this->create_test_dek();
+		$data = array( 'email' => 'rehash@example.test', 'message' => 'explicit KEK path' );
+		$encrypted = $this->encrypt_test_submission( $data, $test_dek );
+
+		$this->assertSame(
+			$data,
+			$this->service->decrypt_submission_with_kek(
+				$encrypted['encrypted_data'],
+				$encrypted['iv'],
+				$encrypted['auth_tag'],
+				$test_dek['encrypted_dek'],
+				$test_dek['dek_iv'],
+				$test_dek['form_id'],
+				41,
+				CryptoContext::AAD_VERSION,
+				CryptoContext::AAD_VERSION,
+				$test_dek['crypto_mac'],
+				$encrypted['crypto_mac'],
+				null,
+				$this->key_manager->get_kek()
+			)
+		);
+	}
+
+	public function test_explicit_kek_decrypt_requires_guard_for_v0_before_mac_or_payload_read(): void
+	{
+		$form_dek = $this->create_test_dek( 7, CryptoContext::LEGACY_VERSION );
+		$legacy = $this->create_legacy_v0_submission( array( 'field' => 'legacy' ), $form_dek );
+
+		$this->expectException( CryptoHeaderMigrationRequired::class );
+		$this->service->decrypt_submission_with_kek(
+			$legacy['encrypted_data'],
+			$legacy['iv'],
+			$legacy['auth_tag'],
+			$form_dek['encrypted_dek'],
+			$form_dek['dek_iv'],
+			$form_dek['form_id'],
+			41,
+			CryptoContext::LEGACY_VERSION,
+			CryptoContext::LEGACY_VERSION,
+			$form_dek['crypto_mac'],
+			$legacy['crypto_mac'],
+			null,
+			$this->key_manager->get_kek()
+		);
+	}
+
+	public function test_explicit_kek_decrypt_reads_v0_only_with_signed_completed_guard(): void
+	{
+		$this->trust_test_legacy_baseline();
+		$form_dek = $this->create_test_dek( 7, CryptoContext::LEGACY_VERSION );
+		$data = array( 'email' => 'trusted-legacy@example.test', 'message' => 'signed baseline' );
+		$legacy = $this->create_legacy_v0_submission( $data, $form_dek );
+
+		$this->assertSame(
+			$data,
+			$this->service->decrypt_submission_with_kek(
+				$legacy['encrypted_data'],
+				$legacy['iv'],
+				$legacy['auth_tag'],
+				$form_dek['encrypted_dek'],
+				$form_dek['dek_iv'],
+				$form_dek['form_id'],
+				41,
+				CryptoContext::LEGACY_VERSION,
+				CryptoContext::LEGACY_VERSION,
+				$form_dek['crypto_mac'],
+				$legacy['crypto_mac'],
+				null,
+				$this->key_manager->get_kek()
+			)
+		);
+	}
+
+	public function test_explicit_kek_decrypt_rejects_tampered_row_mac(): void
+	{
+		$test_dek = $this->create_test_dek();
+		$encrypted = $this->encrypt_test_submission( array( 'field' => 'v1' ), $test_dek );
+		$encrypted['crypto_mac'][0] = '0' === $encrypted['crypto_mac'][0] ? '1' : '0';
+
+		$this->expectExceptionMessage( 'Crypto header authentication failed.' );
+		$this->service->decrypt_submission_with_kek(
+			$encrypted['encrypted_data'], $encrypted['iv'], $encrypted['auth_tag'],
+			$test_dek['encrypted_dek'], $test_dek['dek_iv'], 7, 41, 1, 1,
+			$test_dek['crypto_mac'], $encrypted['crypto_mac'], null, $this->key_manager->get_kek()
+		);
+	}
+
+	public function test_explicit_kek_decrypt_rejects_authenticated_non_object_json(): void
+	{
+		$test_dek = $this->create_test_dek();
+		$submission_id = 41;
+		$aad = CryptoContext::submission( $test_dek['form_id'], $submission_id, CryptoContext::AAD_VERSION );
+		$encrypted = $this->encrypt_primitive( 'null', $test_dek['raw_dek'], $aad );
+		$mac = ( new CryptoAuthenticator( $this->key_manager ) )->submission_mac_with_kek(
+			$this->key_manager->get_kek(), $test_dek['form_id'], $submission_id, 1,
+			$encrypted['ciphertext'], $encrypted['iv'], $encrypted['tag'], null
+		);
+
+		$this->expectExceptionMessage( 'Decrypted submission data is not a valid JSON object.' );
+		$this->service->decrypt_submission_with_kek(
+			$encrypted['ciphertext'], $encrypted['iv'], $encrypted['tag'],
+			$test_dek['encrypted_dek'], $test_dek['dek_iv'], $test_dek['form_id'], $submission_id,
+			1, 1, $test_dek['crypto_mac'], $mac, null, $this->key_manager->get_kek()
+		);
+	}
+
+	public function test_versioned_file_writer_rejects_legacy_file_crypto_version(): void
+	{
+		$this->expectExceptionMessage( 'New files must use crypto version 1.' );
+		$this->service->encrypt_file_versioned( 'payload', 'wrapper', 'iv', 7, 41, 50, 12, 1, str_repeat( 'a', 64 ), CryptoContext::LEGACY_VERSION );
 	}
 }

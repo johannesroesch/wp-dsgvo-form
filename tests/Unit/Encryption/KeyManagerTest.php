@@ -4,11 +4,13 @@ declare(strict_types=1);
 namespace WpDsgvoForm\Tests\Unit\Encryption;
 
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use Brain\Monkey\Functions;
 use WpDsgvoForm\Encryption\CryptoAuthenticator;
 use WpDsgvoForm\Encryption\CryptoContext;
+use WpDsgvoForm\Encryption\CryptoHeaderMigrationRequired;
 use WpDsgvoForm\Encryption\KeyManager;
 use WpDsgvoForm\Tests\TestCase;
 
@@ -324,6 +326,114 @@ class KeyManagerTest extends TestCase
 		$this->expectException( \RuntimeException::class );
 		$this->expectExceptionMessageMatches( '/exactly 32 bytes/' );
 		$this->key_manager->encrypt_dek( str_repeat( "\x01", 16 ) );
+	}
+
+	public function test_form_dek_encryption_rejects_legacy_write_version(): void
+	{
+		$this->expectExceptionMessage( 'New form DEK wrappers must use crypto version 1.' );
+		$this->key_manager->encrypt_form_dek( 9, $this->key_manager->generate_dek(), CryptoContext::LEGACY_VERSION );
+	}
+
+	public function test_self_test_performs_a_dek_roundtrip(): void
+	{
+		self::define_test_kek();
+		$this->assertTrue( $this->key_manager->self_test() );
+	}
+
+	public function test_explicit_kek_form_wrapper_encrypts_authenticates_and_decrypts(): void
+	{
+		$kek = random_bytes( 32 );
+		$dek = $this->key_manager->generate_dek();
+		$wrapped = $this->key_manager->encrypt_form_dek_with_kek( $kek, 27, $dek, CryptoContext::AAD_VERSION );
+
+		$this->assertMatchesRegularExpression( '/^[a-f0-9]{64}$/', $wrapped['crypto_mac'] );
+		$this->assertSame(
+			$dek,
+			$this->key_manager->decrypt_form_dek_with_kek( $kek, 27, $wrapped['encrypted_dek'], $wrapped['dek_iv'], CryptoContext::AAD_VERSION, $wrapped['crypto_mac'] )
+		);
+	}
+
+	public function test_explicit_kek_form_wrapper_rejects_legacy_write_version(): void
+	{
+		$this->expectExceptionMessage( 'New form DEK wrappers must use crypto version 1.' );
+		$this->key_manager->encrypt_form_dek_with_kek( random_bytes( 32 ), 9, $this->key_manager->generate_dek(), CryptoContext::LEGACY_VERSION );
+	}
+
+	public function test_explicit_kek_unbound_decryption_is_disabled(): void
+	{
+		$this->expectExceptionMessage( 'Unbound DEK decryption is disabled' );
+		$this->key_manager->decrypt_dek_with_kek( random_bytes( 32 ), 'wrapper', 'iv' );
+	}
+
+	public function test_explicit_key_derivations_reject_short_keks(): void
+	{
+		$this->expectExceptionMessage( 'KEK must be exactly 32 bytes.' );
+		$this->key_manager->derive_crypto_header_mac_key_from_kek( str_repeat( "\x01", 16 ) );
+	}
+
+	public function test_explicit_lookup_hash_uses_the_supplied_key_and_normalizes_email(): void
+	{
+		$key = random_bytes( 32 );
+		$first = $this->key_manager->calculate_lookup_hash_with_key( $key, ' Person@Example.Test ' );
+		$this->assertSame( $first, $this->key_manager->calculate_lookup_hash_with_key( $key, 'person@example.test' ) );
+		$this->assertMatchesRegularExpression( '/^[a-f0-9]{64}$/', $first );
+	}
+
+	public function test_legacy_explicit_kek_decryption_fails_closed_without_signed_guard(): void
+	{
+		$kek = random_bytes( 32 );
+		$dek = $this->key_manager->generate_dek();
+		$wrapped = $this->key_manager->encrypt_dek_with_kek( $kek, $dek );
+		$mac = ( new CryptoAuthenticator( $this->key_manager ) )->form_mac_with_kek( $kek, 9, CryptoContext::LEGACY_VERSION, $wrapped['encrypted_dek'], $wrapped['dek_iv'] );
+
+		$this->expectException( CryptoHeaderMigrationRequired::class );
+		$this->key_manager->decrypt_form_dek_with_kek( $kek, 9, $wrapped['encrypted_dek'], $wrapped['dek_iv'], CryptoContext::LEGACY_VERSION, $mac );
+	}
+
+	public function test_legacy_explicit_kek_decryption_succeeds_only_with_signed_completed_guard(): void
+	{
+		$kek = random_bytes( 32 );
+		$dek = $this->key_manager->generate_dek();
+		$wrapped = $this->key_manager->encrypt_dek_with_kek( $kek, $dek );
+		$mac = ( new CryptoAuthenticator( $this->key_manager ) )->form_mac_with_kek( $kek, 9, CryptoContext::LEGACY_VERSION, $wrapped['encrypted_dek'], $wrapped['dek_iv'] );
+		$guard = ( new CryptoAuthenticator( $this->key_manager ) )->create_migration_guard_with_kek( $kek, hash( 'sha256', 'explicit legacy baseline' ), 1, 0, 0, '2026-12-14T00:00:00Z' );
+		Functions\when( 'get_option' )->justReturn( $guard );
+
+		$this->assertSame(
+			$dek,
+			$this->key_manager->decrypt_form_dek_with_kek( $kek, 9, $wrapped['encrypted_dek'], $wrapped['dek_iv'], CryptoContext::LEGACY_VERSION, $mac )
+		);
+	}
+
+	public static function malformed_explicit_dek_wrappers(): array
+	{
+		return array(
+			'invalid ciphertext base64' => array( '!!!invalid!!!', base64_encode( str_repeat( "\0", 12 ) ), 'Invalid base64 encoding in DEK data.' ),
+			'invalid IV length' => array( base64_encode( str_repeat( "\0", 48 ) ), base64_encode( str_repeat( "\0", 8 ) ), 'Invalid IV length' ),
+			'wrapped data too short' => array( base64_encode( str_repeat( "\0", 10 ) ), base64_encode( str_repeat( "\0", 12 ) ), 'Encrypted DEK data is too short.' ),
+		);
+	}
+
+	#[DataProvider( 'malformed_explicit_dek_wrappers' )]
+	public function test_explicit_kek_form_decrypt_rejects_malformed_authenticated_wrapper( string $encrypted, string $iv, string $message ): void
+	{
+		$kek = random_bytes( 32 );
+		$mac = ( new CryptoAuthenticator( $this->key_manager ) )->form_mac_with_kek( $kek, 9, CryptoContext::AAD_VERSION, $encrypted, $iv );
+		$this->expectExceptionMessage( $message );
+		$this->key_manager->decrypt_form_dek_with_kek( $kek, 9, $encrypted, $iv, CryptoContext::AAD_VERSION, $mac );
+	}
+
+	public function test_explicit_kek_form_decrypt_rejects_gcm_tampering_after_valid_header_mac(): void
+	{
+		$kek = random_bytes( 32 );
+		$other_kek = random_bytes( 32 );
+		$dek = $this->key_manager->generate_dek();
+		$aad = CryptoContext::form_dek_wrapper( 9, CryptoContext::AAD_VERSION );
+		$wrapped = $this->key_manager->encrypt_dek_with_kek_and_aad( $other_kek, $dek, $aad );
+		$mac = ( new CryptoAuthenticator( $this->key_manager ) )->form_mac_with_kek( $kek, 9, CryptoContext::AAD_VERSION, $wrapped['encrypted_dek'], $wrapped['dek_iv'] );
+
+		$this->expectExceptionMessage( 'DEK decryption failed.' );
+		$this->key_manager->decrypt_form_dek_with_kek( $kek, 9, $wrapped['encrypted_dek'], $wrapped['dek_iv'], CryptoContext::AAD_VERSION, $mac );
 	}
 
 	// ─── HMAC key derivation (SEC-ENC-14) ───────────────────

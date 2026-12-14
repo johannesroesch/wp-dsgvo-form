@@ -14,6 +14,7 @@ class CryptoMaintenanceLockTest extends TestCase {
 	private bool $had_previous_wpdb = false;
 	private array $queries = array();
 	private string $lock_result = '1';
+	private string $release_result = '1';
 
 	protected function setUp(): void {
 		parent::setUp();
@@ -37,7 +38,10 @@ class CryptoMaintenanceLockTest extends TestCase {
 		$wpdb->shouldReceive( 'get_var' )->byDefault()->andReturnUsing(
 			function ( string $query ): string {
 				$this->queries[] = $query;
-				return str_contains( $query, 'GET_LOCK' ) ? $this->lock_result : '1';
+				if ( str_contains( $query, 'GET_LOCK' ) ) {
+					return $this->lock_result;
+				}
+				return $this->release_result;
 			}
 		);
 		$GLOBALS['wpdb'] = $wpdb;
@@ -98,6 +102,32 @@ class CryptoMaintenanceLockTest extends TestCase {
 		$this->assertCount( 2, $this->queries, 'Re-entry must not issue a second GET_LOCK; the existing lock is released once.' );
 		$this->assertStringContainsString( 'GET_LOCK(', $this->queries[0] );
 		$this->assertStringContainsString( 'RELEASE_LOCK(', $this->queries[1] );
+	}
+
+	public function test_unacquired_release_is_a_noop(): void {
+		( new CryptoMaintenanceLock() )->release();
+		$this->assertSame( array(), $this->queries );
+	}
+
+	public function test_release_failure_clears_process_reentrancy_guard_for_a_later_acquire(): void {
+		$first = new CryptoMaintenanceLock();
+		$first->acquire();
+		$this->release_result = '0';
+		try {
+			$first->release();
+			$this->fail( 'A failed advisory-lock release must be surfaced.' );
+		} catch ( \RuntimeException $exception ) {
+			$this->assertStringContainsString( 'Could not confirm release', $exception->getMessage() );
+		}
+
+		$this->release_result = '1';
+		$second = new CryptoMaintenanceLock();
+		$second->acquire();
+		$second->release();
+
+		$this->assertCount( 4, $this->queries );
+		$this->assertStringContainsString( 'GET_LOCK(', $this->queries[2], 'The process reentrancy guard must be cleared even when RELEASE_LOCK fails.' );
+		$this->assertStringContainsString( 'RELEASE_LOCK(', $this->queries[3] );
 	}
 
 	private function lock_name_from_prefix(): string {

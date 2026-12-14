@@ -13,8 +13,11 @@ declare(strict_types=1);
 namespace WpDsgvoForm\Tests\Unit\Form;
 
 use WpDsgvoForm\Models\Submission;
+use WpDsgvoForm\Models\Form;
+use WpDsgvoForm\Encryption\EncryptionService;
 use WpDsgvoForm\Tests\TestCase;
 use Brain\Monkey\Functions;
+use Mockery;
 
 /**
  * Tests for the Submission model.
@@ -918,6 +921,86 @@ class SubmissionTest extends TestCase {
 		$this->assertTrue( $pending->form_deletion_pending );
 		$this->assertFalse( $legacy->deletion_pending );
 		$this->assertFalse( $legacy->form_deletion_pending );
+	}
+
+	public function test_decrypt_data_rejects_form_without_authenticated_header(): void {
+		$submission = $this->make_valid_submission();
+		$submission->id = 29;
+		$form = new Form();
+		$form->id = 7;
+		$form->crypto_version = 0;
+		$form->crypto_mac = null;
+		$encryption = Mockery::mock( EncryptionService::class );
+		$encryption->shouldNotReceive( 'decrypt_submission_versioned' );
+
+		$this->expectException( \RuntimeException::class );
+		$this->expectExceptionMessage( 'Authenticated crypto metadata is required' );
+		$submission->decrypt_data( $encryption, $form );
+	}
+
+	public function test_decrypt_data_rejects_submission_without_authenticated_header(): void {
+		$submission = $this->make_valid_submission();
+		$submission->id = 29;
+		$submission->crypto_mac = null;
+		$form = new Form();
+		$form->id = 7;
+		$form->crypto_mac = str_repeat( 'a', 64 );
+		$encryption = Mockery::mock( EncryptionService::class );
+		$encryption->shouldNotReceive( 'decrypt_submission_versioned' );
+
+		$this->expectException( \RuntimeException::class );
+		$this->expectExceptionMessage( 'Authenticated crypto metadata is required' );
+		$submission->decrypt_data( $encryption, $form );
+	}
+
+	public function test_decrypt_data_forwards_form_and_submission_header_context(): void {
+		$submission = $this->make_valid_submission();
+		$submission->id = 29;
+		$submission->crypto_version = 0;
+		$submission->crypto_mac = str_repeat( 'b', 64 );
+		$submission->email_lookup_hash = 'fixture-lookup-hash';
+		$form = new Form();
+		$form->id = 7;
+		$form->crypto_version = 0;
+		$form->crypto_mac = str_repeat( 'a', 64 );
+		$form->encrypted_dek = 'fixture-encrypted-dek';
+		$form->dek_iv = 'fixture-dek-iv';
+		$encryption = Mockery::mock( EncryptionService::class );
+		$encryption->shouldReceive( 'decrypt_submission_versioned' )->once()->with(
+			$submission->encrypted_data,
+			$submission->iv,
+			$submission->auth_tag,
+			'fixture-encrypted-dek',
+			'fixture-dek-iv',
+			7,
+			29,
+			0,
+			0,
+			str_repeat( 'a', 64 ),
+			str_repeat( 'b', 64 ),
+			'fixture-lookup-hash'
+		)->andReturn( array( 'fixture_field' => 'test-only' ) );
+
+		$this->assertSame( array( 'fixture_field' => 'test-only' ), $submission->decrypt_data( $encryption, $form ) );
+	}
+
+	public function test_save_persists_present_crypto_mac_header(): void {
+		$wpdb = $this->mock_wpdb();
+		$submission = $this->make_valid_submission();
+		$submission->crypto_version = 1;
+		$submission->crypto_mac = str_repeat( 'c', 64 );
+		$wpdb->insert_id = 57;
+		$inserted = null;
+		$wpdb->shouldReceive( 'insert' )->once()->andReturnUsing(
+			function ( string $table, array $data ) use ( &$inserted ): int {
+				$inserted = $data;
+				return 1;
+			}
+		);
+
+		$this->assertSame( 57, $submission->save() );
+		$this->assertSame( 1, $inserted['crypto_version'] );
+		$this->assertSame( str_repeat( 'c', 64 ), $inserted['crypto_mac'] );
 	}
 
 	// ──────────────────────────────────────────────────

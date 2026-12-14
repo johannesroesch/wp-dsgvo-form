@@ -235,80 +235,17 @@ class SubmissionListViewTest extends TestCase {
 		Functions\when( 'wp_unslash' )->returnArg();
 
 		// Form::find_all returns one form.
-		$form_row = [
-			'id'                   => '1',
-			'title'                => 'Kontakt',
-			'slug'                 => 'kontakt',
-			'is_active'            => '1',
-			'retention_days'       => '90',
-			'legal_basis'          => 'consent',
-			'consent_text'         => 'Ja',
-			'consent_text_version' => '1',
-			'consent_locale'       => 'de_DE',
-			'recipient_email'      => null,
-			'encrypted_dek'        => null,
-			'dek_iv'               => null,
-			'created_at'           => '2026-01-01 00:00:00',
-			'updated_at'           => '2026-01-01 00:00:00',
-		];
+		$form_row = $this->make_form_row();
 		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
 		$this->wpdb->shouldReceive( 'get_results' )
 			->andReturn(
 				[ $form_row ], // Form::find_all
 				[
-					// Submission rows for form 1.
-					[
-						'id'                   => '100',
-						'form_id'              => '1',
-						'submitted_at'         => '2026-01-02 10:00:00',
-						'is_read'              => '0',
-						'expires_at'           => null,
-						'consent_text_version' => null,
-						'consent_timestamp'    => null,
-						'email_lookup_hash'    => null,
-						'consent_locale'       => null,
-						'is_restricted'        => '0',
-						'processed_by'         => '11',
-						'processed_at'         => '2026-01-02 09:00:00',
-					],
-					[
-						'id'                   => '101',
-						'form_id'              => '1',
-						'submitted_at'         => '2026-01-01 10:00:00',
-						'is_read'              => '1',
-						'expires_at'           => null,
-						'consent_text_version' => null,
-						'consent_timestamp'    => null,
-						'email_lookup_hash'    => null,
-						'consent_locale'       => null,
-						'is_restricted'        => '0',
-						'processed_by'         => '12',
-						'processed_at'         => '2026-01-02 09:30:00',
-					],
-					[
-						'id'                   => '102',
-						'form_id'              => '1',
-						'submitted_at'         => '2026-01-01 09:00:00',
-						'is_read'              => '0',
-						'expires_at'           => null,
-						'consent_text_version' => null,
-						'consent_timestamp'    => null,
-						'email_lookup_hash'    => null,
-						'consent_locale'       => null,
-						'is_restricted'        => '1',
-					],
-					[
-						'id'                   => '103',
-						'form_id'              => '1',
-						'submitted_at'         => '2025-12-31 10:00:00',
-						'is_read'              => '1',
-						'expires_at'           => null,
-						'consent_text_version' => null,
-						'consent_timestamp'    => null,
-						'email_lookup_hash'    => null,
-						'consent_locale'       => null,
-						'is_restricted'        => '0',
-					],
+					// Processed unread, processed read, restricted unread, ordinary read.
+					$this->make_submission_row( array( 'id' => '100', 'submitted_at' => '2026-01-02 10:00:00', 'is_read' => '0', 'processed_by' => '11', 'processed_at' => '2026-01-02 09:00:00' ) ),
+					$this->make_submission_row( array( 'id' => '101', 'submitted_at' => '2026-01-01 10:00:00', 'is_read' => '1', 'processed_by' => '12', 'processed_at' => '2026-01-02 09:30:00' ) ),
+					$this->make_submission_row( array( 'id' => '102', 'submitted_at' => '2026-01-01 09:00:00', 'is_read' => '0', 'is_restricted' => '1' ) ),
+					$this->make_submission_row( array( 'id' => '103', 'submitted_at' => '2025-12-31 10:00:00', 'is_read' => '1' ) ),
 				]
 			);
 
@@ -329,6 +266,33 @@ class SubmissionListViewTest extends TestCase {
 		$this->assertStringContainsString( 'Gelesen', $output );
 		$this->assertSame( 2, substr_count( $output, 'Bearbeitet' ) );
 		$this->assertStringContainsString( 'Gesperrt (Art. 18)', $output );
+	}
+
+	public function test_pending_child_or_parent_status_takes_precedence_over_read_and_restriction(): void {
+		$this->access_control->shouldReceive( 'is_supervisor' )->with( 1 )->andReturn( true );
+		$this->access_control->shouldReceive( 'is_admin' )->with( 1 )->andReturn( false );
+		$this->wpdb->shouldReceive( 'insert' )->andReturn( 1 );
+		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
+		$this->wpdb->shouldReceive( 'get_results' )->andReturn(
+			array( $this->make_form_row() ),
+			array(
+				$this->make_submission_row( array( 'id' => '401', 'is_read' => '0', 'deletion_pending' => '1' ) ),
+				$this->make_submission_row( array( 'id' => '402', 'is_read' => '1', 'is_restricted' => '1', 'form_deletion_pending' => '1' ) ),
+			)
+		);
+		$this->wpdb->shouldReceive( 'get_var' )->andReturn( '2' );
+		Functions\when( 'current_time' )->justReturn( '2026-01-01 00:00:00' );
+		Functions\when( 'wp_unslash' )->returnArg();
+		Functions\when( 'get_transient' )->justReturn( false );
+		Functions\when( 'set_transient' )->justReturn( true );
+		Functions\when( 'wp_date' )->justReturn( '01.01.2026 10:00' );
+		Functions\when( 'get_option' )->justReturn( 'Y-m-d' );
+		$_GET = array();
+
+		$output = $this->capture_render( 1 );
+
+		$this->assertSame( 2, substr_count( $output, 'Löschung ausstehend' ) );
+		$this->assertStringNotContainsString( 'Gesperrt (Art. 18)', $output );
 	}
 
 	// ------------------------------------------------------------------
@@ -841,52 +805,15 @@ class SubmissionListViewTest extends TestCase {
 		Functions\when( 'wp_unslash' )->returnArg();
 
 		// One form, two submissions (less than PER_PAGE).
-		$form_row = [
-			'id'                   => '1',
-			'title'                => 'Kontakt',
-			'slug'                 => 'kontakt',
-			'is_active'            => '1',
-			'retention_days'       => '90',
-			'legal_basis'          => 'consent',
-			'consent_text'         => 'Ja',
-			'consent_text_version' => '1',
-			'consent_locale'       => 'de_DE',
-			'recipient_email'      => null,
-			'encrypted_dek'        => null,
-			'dek_iv'               => null,
-			'created_at'           => '2026-01-01 00:00:00',
-			'updated_at'           => '2026-01-01 00:00:00',
-		];
+		$form_row = $this->make_form_row();
 
 		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
 		$this->wpdb->shouldReceive( 'get_results' )
 			->andReturn(
 				[ $form_row ],
 				[
-					[
-						'id'                   => '100',
-						'form_id'              => '1',
-						'submitted_at'         => '2026-01-02 10:00:00',
-						'is_read'              => '0',
-						'expires_at'           => null,
-						'consent_text_version' => null,
-						'consent_timestamp'    => null,
-						'email_lookup_hash'    => null,
-						'consent_locale'       => null,
-						'is_restricted'        => '0',
-					],
-					[
-						'id'                   => '101',
-						'form_id'              => '1',
-						'submitted_at'         => '2026-01-01 10:00:00',
-						'is_read'              => '1',
-						'expires_at'           => null,
-						'consent_text_version' => null,
-						'consent_timestamp'    => null,
-						'email_lookup_hash'    => null,
-						'consent_locale'       => null,
-						'is_restricted'        => '0',
-					],
+					$this->make_submission_row( array( 'id' => '100', 'submitted_at' => '2026-01-02 10:00:00', 'is_read' => '0' ) ),
+					$this->make_submission_row( array( 'id' => '101', 'submitted_at' => '2026-01-01 10:00:00', 'is_read' => '1' ) ),
 				]
 			);
 
@@ -922,6 +849,65 @@ class SubmissionListViewTest extends TestCase {
 		$this->assertIsInt( $constant );
 		$this->assertGreaterThan( 0, $constant );
 		$this->assertLessThanOrEqual( 100, $constant, 'PER_PAGE must not exceed 100 to prevent memory issues.' );
+	}
+
+	/**
+	 * Builds a full form row used by list rendering tests, with per-case overrides.
+	 *
+	 * @param array<string, mixed> $overrides Row values to replace.
+	 * @return array<string, mixed>
+	 */
+	private function make_form_row( array $overrides = array() ): array {
+		return array_merge(
+			array(
+				'id'                   => '1',
+				'title'                => 'Kontakt',
+				'slug'                 => 'kontakt',
+				'is_active'            => '1',
+				'retention_days'       => '90',
+				'legal_basis'          => 'consent',
+				'consent_text'         => 'Ja',
+				'consent_version'      => '1',
+				'consent_locale'       => 'de_DE',
+				'recipient_email'      => null,
+				'encrypted_dek'        => null,
+				'dek_iv'               => null,
+				'deletion_pending'     => '0',
+				'crypto_version'       => '0',
+				'crypto_mac'           => null,
+				'created_at'           => '2026-01-01 00:00:00',
+				'updated_at'           => '2026-01-01 00:00:00',
+			),
+			$overrides
+		);
+	}
+
+	/**
+	 * Builds a complete list projection row so status/ID assertions remain local.
+	 *
+	 * @param array<string, mixed> $overrides Row values to replace.
+	 * @return array<string, mixed>
+	 */
+	private function make_submission_row( array $overrides = array() ): array {
+		return array_merge(
+			array(
+				'id'                    => '0',
+				'form_id'               => '1',
+				'submitted_at'          => '2026-01-01 10:00:00',
+				'is_read'               => '0',
+				'expires_at'            => null,
+				'consent_text_version'  => null,
+				'consent_timestamp'     => null,
+				'email_lookup_hash'     => null,
+				'consent_locale'        => null,
+				'is_restricted'         => '0',
+				'deletion_pending'      => '0',
+				'form_deletion_pending' => '0',
+				'processed_by'          => null,
+				'processed_at'          => null,
+			),
+			$overrides
+		);
 	}
 
 	/**

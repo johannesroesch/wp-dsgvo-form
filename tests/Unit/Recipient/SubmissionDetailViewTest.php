@@ -11,6 +11,7 @@ namespace WpDsgvoForm\Tests\Unit\Recipient;
 
 use WpDsgvoForm\Auth\AccessControl;
 use WpDsgvoForm\Audit\AuditLogger;
+use WpDsgvoForm\Audit\AuditException;
 use WpDsgvoForm\Encryption\EncryptionService;
 use WpDsgvoForm\Models\Form;
 use WpDsgvoForm\Models\Field;
@@ -20,6 +21,8 @@ use WpDsgvoForm\Recipient\SubmissionDetailView;
 use WpDsgvoForm\Tests\TestCase;
 use Brain\Monkey\Functions;
 use Mockery;
+use PHPUnit\Framework\Attributes\PreserveGlobalState;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 
 /**
  * Tests for SubmissionDetailView: IDOR protection, error rendering,
@@ -468,6 +471,201 @@ class SubmissionDetailViewTest extends TestCase {
 
 		$this->assertSame( 2, substr_count( $output, 'keine Berechtigung' ) );
 		$this->assertStringNotContainsString( 'private@example.test', $output );
+	}
+
+	public function test_loaded_submission_pending_marker_stops_before_audit_or_decryption(): void {
+		$this->access_control->shouldReceive( 'can_view_submission' )->once()->with( 20, 5 )->andReturn( true );
+		$this->audit_logger->shouldNotReceive( 'require_log' );
+		$this->encryption->shouldNotReceive( 'decrypt_submission_versioned' );
+		$this->wpdb->shouldReceive( 'prepare' )->once()->andReturn( 'SQL' );
+		$this->wpdb->shouldReceive( 'get_row' )->once()->andReturn(
+			$this->make_submission_row( array( 'id' => '5', 'deletion_pending' => '1' ) )
+		);
+		$this->wpdb->shouldNotReceive( 'get_results' );
+		$this->wpdb->shouldNotReceive( 'query' );
+		$_GET                       = array();
+		$_SERVER['REQUEST_METHOD'] = 'GET';
+		Functions\when( 'sanitize_text_field' )->returnArg();
+
+		ob_start();
+		$this->view->render( 20, 5 );
+		$output = ob_get_clean();
+
+		$this->assertStringContainsString( 'wird gelöscht', $output );
+		$this->assertStringNotContainsString( 'encrypted_blob', $output );
+	}
+
+	public function test_parent_pending_revalidation_after_audit_stops_before_fields_and_decryption(): void {
+		$this->access_control->shouldReceive( 'can_view_submission' )->times( 3 )->with( 20, 5 )->andReturn( true, true, true );
+		$this->access_control->shouldReceive( 'is_submission_deletion_pending' )->once()->with( 5 )->andReturn( true );
+		$this->audit_logger->shouldReceive( 'require_log' )->once()->with( 20, 'view', 5, 10 );
+		$this->encryption->shouldNotReceive( 'decrypt_submission_versioned' );
+		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
+		$this->wpdb->shouldReceive( 'get_row' )->twice()->andReturn(
+			$this->make_submission_row( array( 'id' => '5', 'form_id' => '10', 'is_read' => '0' ) ),
+			$this->make_form_row( array( 'id' => '10' ) )
+		);
+		$this->wpdb->shouldNotReceive( 'get_results' );
+		$this->wpdb->shouldNotReceive( 'update' );
+		$this->wpdb->shouldNotReceive( 'query' );
+		$_GET                       = array();
+		$_SERVER['REQUEST_METHOD'] = 'GET';
+		Functions\when( 'sanitize_text_field' )->returnArg();
+		Functions\when( 'get_transient' )->justReturn( false );
+		Functions\when( 'set_transient' )->justReturn( true );
+
+		ob_start();
+		$this->view->render( 20, 5 );
+		$output = ob_get_clean();
+
+		$this->assertStringContainsString( 'wird gelöscht', $output );
+		$this->assertStringNotContainsString( 'encrypted_blob', $output );
+	}
+
+	public function test_required_view_audit_failure_stops_before_form_read_and_payload_work(): void {
+		$this->access_control->shouldReceive( 'can_view_submission' )->twice()->with( 20, 5 )->andReturn( true, true );
+		$this->audit_logger->shouldReceive( 'require_log' )->once()->andThrow( new AuditException( 'audit unavailable' ) );
+		$this->encryption->shouldNotReceive( 'decrypt_submission_versioned' );
+		$this->wpdb->shouldReceive( 'prepare' )->once()->andReturn( 'SQL' );
+		$this->wpdb->shouldReceive( 'get_row' )->once()->andReturn(
+			$this->make_submission_row( array( 'id' => '5', 'form_id' => '10', 'is_read' => '0' ) )
+		);
+		$this->wpdb->shouldNotReceive( 'get_results' );
+		$this->wpdb->shouldNotReceive( 'update' );
+		$_GET                       = array();
+		$_SERVER['REQUEST_METHOD'] = 'GET';
+		Functions\when( 'sanitize_text_field' )->returnArg();
+
+		ob_start();
+		$this->view->render( 20, 5 );
+		$output = ob_get_clean();
+
+		$this->assertStringContainsString( 'nicht protokolliert', $output );
+		$this->assertStringNotContainsString( 'encrypted_blob', $output );
+	}
+
+	public function test_view_permission_revoked_after_audit_prevents_parent_lookup(): void {
+		$this->access_control->shouldReceive( 'can_view_submission' )->times( 3 )->with( 20, 5 )->andReturn( true, true, false );
+		$this->audit_logger->shouldReceive( 'require_log' )->once()->with( 20, 'view', 5, 10 );
+		$this->encryption->shouldNotReceive( 'decrypt_submission_versioned' );
+		$this->wpdb->shouldReceive( 'prepare' )->once()->andReturn( 'SQL' );
+		$this->wpdb->shouldReceive( 'get_row' )->once()->andReturn(
+			$this->make_submission_row( array( 'id' => '5', 'form_id' => '10', 'is_read' => '0' ) )
+		);
+		$this->wpdb->shouldNotReceive( 'get_results' );
+		$this->wpdb->shouldNotReceive( 'update' );
+		$_GET                       = array();
+		$_SERVER['REQUEST_METHOD'] = 'GET';
+		Functions\when( 'sanitize_text_field' )->returnArg();
+
+		ob_start();
+		$this->view->render( 20, 5 );
+		$output = ob_get_clean();
+
+		$this->assertStringContainsString( 'keine Berechtigung', $output );
+		$this->assertStringNotContainsString( 'encrypted_blob', $output );
+	}
+
+	/** @test */
+	public function test_restriction_audit_failure_notice_is_neutral(): void {
+		$_GET = array( 'do' => 'restrict', '_wpnonce' => 'valid-nonce' );
+		Functions\when( 'sanitize_text_field' )->returnArg();
+		Functions\when( 'current_user_can' )->justReturn( true );
+		Functions\expect( 'wp_verify_nonce' )->once()->with( 'valid-nonce', 'dsgvo_recipient_action_5' )->andReturn( true );
+		$this->audit_logger->shouldReceive( 'set_submission_restricted' )->once()->with( 1, 5, true )->andReturn( false );
+		$handle = new \ReflectionMethod( SubmissionDetailView::class, 'handle_actions' );
+		$handle->setAccessible( true );
+		$handle->invoke( $this->view, 1, 5 );
+		$performed = new \ReflectionProperty( SubmissionDetailView::class, 'action_performed' );
+		$performed->setAccessible( true );
+		$type = new \ReflectionProperty( SubmissionDetailView::class, 'action_type' );
+		$type->setAccessible( true );
+		$this->assertTrue( $performed->getValue( $this->view ) );
+		$this->assertSame( 'restriction_failed', $type->getValue( $this->view ) );
+		$row = $this->make_submission_row( array( 'id' => '5', 'is_restricted' => '1' ) );
+
+		$notice = $this->capture_status_notice( $this->view, $row, 'restriction_failed' );
+
+		$this->assertStringContainsString( 'Sperre konnte nicht sicher protokolliert', $notice );
+		$this->assertStringNotContainsString( 'Sperre aufgehoben', $notice );
+	}
+
+	/**
+	 * @test
+	 * The public detail render marks an unread submission read only after successful
+	 * header-authenticated decryption; encryption behavior itself is mocked.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_successful_authenticated_render_marks_submission_read_and_shows_actions(): void {
+		if ( ! defined( 'DSGVO_FORM_ENCRYPTION_KEY' ) ) {
+			define( 'DSGVO_FORM_ENCRYPTION_KEY', 'isolated-view-test-key' );
+		}
+		$this->access_control->shouldReceive( 'can_view_submission' )->times( 4 )->with( 20, 5 )->andReturn( true );
+		$this->access_control->shouldReceive( 'is_submission_deletion_pending' )->once()->with( 5 )->andReturn( false );
+		$this->access_control->shouldReceive( 'is_supervisor' )->with( 20 )->andReturn( false );
+		$this->access_control->shouldReceive( 'is_admin' )->with( 20 )->andReturn( false );
+		$this->audit_logger->shouldReceive( 'require_log' )->once()->with( 20, 'view', 5, 10 );
+		$this->encryption->shouldReceive( 'decrypt_submission_versioned' )->once()->with(
+			'encrypted_blob',
+			'iv_value',
+			'tag_value',
+			'form-dek',
+			'form-iv',
+			10,
+			5,
+			0,
+			0,
+			str_repeat( 'a', 64 ),
+			str_repeat( 'b', 64 ),
+			null
+		)->andReturn( array( 'name' => 'fixture-only' ) );
+		$this->wpdb->shouldReceive( 'prepare' )->andReturnUsing(
+			static function ( string $sql, ...$args ): string {
+				$values = array_map( static fn ( $value ) => is_int( $value ) ? (string) $value : "'" . (string) $value . "'", $args );
+				return vsprintf( str_replace( array( '%d', '%s' ), '%s', $sql ), $values );
+			}
+		);
+		$this->wpdb->shouldReceive( 'get_row' )->twice()->andReturn(
+			$this->make_submission_row( array( 'id' => '5', 'form_id' => '10', 'is_read' => '0', 'crypto_mac' => str_repeat( 'b', 64 ) ) ),
+			$this->make_form_row( array( 'id' => '10', 'crypto_mac' => str_repeat( 'a', 64 ), 'encrypted_dek' => 'form-dek', 'dek_iv' => 'form-iv' ) )
+		);
+		$this->wpdb->shouldReceive( 'get_results' )->once()->andReturn(
+			array(
+				array(
+					'id' => '1',
+					'form_id' => '10',
+					'field_type' => 'text',
+					'label' => 'Name',
+					'name' => 'name',
+					'is_required' => '0',
+				),
+			)
+		);
+		$this->wpdb->shouldReceive( 'query' )->once()->withArgs(
+			static fn ( string $sql ): bool => str_contains( $sql, 'SET s.is_read' )
+				&& str_contains( $sql, 's.deletion_pending' )
+				&& str_contains( $sql, 'f.deletion_pending' )
+		)->andReturn( 1 );
+		Functions\when( 'sanitize_text_field' )->returnArg();
+		Functions\when( 'get_transient' )->justReturn( false );
+		Functions\when( 'set_transient' )->justReturn( true );
+		Functions\when( 'wp_date' )->justReturn( '11.12.2026 10:15' );
+		Functions\when( 'get_option' )->justReturn( 'Y-m-d' );
+		Functions\when( 'get_userdata' )->justReturn( null );
+		Functions\when( 'get_date_from_gmt' )->justReturn( '11.12.2026 10:15' );
+		Functions\when( 'current_user_can' )->justReturn( false );
+		$_GET = array();
+		$_SERVER['REQUEST_METHOD'] = 'GET';
+
+		ob_start();
+		$this->view->render( 20, 5 );
+		$output = ob_get_clean();
+
+		$this->assertStringContainsString( 'fixture-only', $output );
+		$this->assertStringContainsString( 'DSGVO-Aktionen', $output );
+		$this->assertStringContainsString( 'Als bearbeitet markieren', $output );
 	}
 
 	/**
