@@ -44,16 +44,16 @@ JavaScript tests use the project config in `vitest.config.mjs` and setup in `vit
 
 ## Release preparation
 
-The next planned release target is **1.4.0**. This release-preparation PR is a **Draft** and deliberately excludes the Quickfix-owned `.github/workflows/release.yml`; that workflow update is a separate follow-up.
+The next planned release target is **1.4.0**. Prepare `release/1.4.0` as a **Draft PR** with the guarded two-job release workflow.
 
 - Require a green current `main` CI, including the WordPress Plugin Check matrix for 6.8–7.2.
 - Verify the product-owned plugin header and `readme.txt` metadata are finalized and reviewed for version 1.4.0, minimum WordPress 6.8, and tested up to 7.2. This guide does not edit product metadata.
-- Prepare `release/1.4.0` as a Draft PR. Merge only after the CI and required peer, quality, security, architecture, and functional approvals pass.
-- Do **not** tag or publish from this Draft PR: the inherited `main` release workflow is still tag-triggered and creates a non-Draft release. Wait until the separately reviewed two-job release-workflow follow-up is present on `main`.
-- Under that follow-up flow, after merge and green CI, create the annotated `v1.4.0` tag on the verified merge commit. The guard builds the ZIP and creates a **Draft GitHub Release**, not a published release.
+- Merge the Draft PR only after CI and required peer, quality, security, architecture, and functional approvals pass.
+- After merge, create the annotated `v1.4.0` tag on the exact verified merge commit. The release guard also verifies Dependency Review for the merged PR's exact head SHA and expected workflow/app provenance.
+- The guarded two-job workflow builds and verifies the ZIP/checksum, then creates a **Draft GitHub Release**. It does not publish.
 - Complete post-build expert and artifact review, resolve the Core-5 functional veto with the user, and publish the Draft only after separate explicit user authorization.
 
-The tag-triggered release workflow validates the tag, `main` ancestry, product version metadata, merged release PR, and the target commit's CI checks before the full release build. There is no `workflow_dispatch` alternative.
+The tag-triggered release workflow validates the tag, `main` ancestry, product version metadata, merged release PR/head SHA, and check-run provenance before the full release build. There is no `workflow_dispatch` alternative.
 
 **Caution:** `bin/build-release.sh --dry-run` is not a no-write preview. It still bumps the plugin header/readme stable tag, installs dependencies, performs the production build and SRI updates, and runs Composer steps; it only skips creating the ZIP. Do not use it before CI is green when a non-mutating check is required.
 
