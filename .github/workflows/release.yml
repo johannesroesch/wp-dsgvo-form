@@ -30,6 +30,26 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # checkout resolves the tag event to its commit and may write that commit
+      # to refs/tags/<tag>; restore the remote annotated tag before the guard checks it.
+      - name: Restore and verify annotated release tag
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          tag_ref="refs/tags/${TAG_NAME}"
+          git fetch --no-tags origin "+${tag_ref}:${tag_ref}"
+          test "$(git cat-file -t "${tag_ref}")" = "tag" || {
+            echo "::error::Remote release tag is not annotated"
+            exit 1
+          }
+          tag_target="$(git rev-parse "${tag_ref}^{commit}")"
+          test "${tag_target}" = "${TARGET_SHA}" || {
+            echo "::error::Remote release tag target does not match the release event commit"
+            exit 1
+          }
+
       - name: Set up PHP and Composer
         uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
         with:
