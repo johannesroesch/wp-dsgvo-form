@@ -494,6 +494,53 @@ class SubmissionListViewTest extends TestCase {
 		$this->assertStringNotContainsString( 'dsgvo-empfaenger/view/202/', $output );
 	}
 
+	/**
+	 * @test
+	 * Child-only and parent-only pending rows are both filtered before reader data reaches rendering.
+	 */
+	public function test_reader_view_renders_no_pending_child_or_parent_rows(): void {
+		$this->access_control->shouldReceive( 'is_supervisor' )->with( 20 )->andReturn( false );
+		$this->access_control->shouldReceive( 'is_admin' )->with( 20 )->andReturn( false );
+		$this->access_control->shouldReceive( 'can_view_form' )->with( 20, 1 )->andReturn( true );
+		$this->wpdb->shouldReceive( 'prepare' )->andReturnUsing( static fn ( string $sql ): string => $sql );
+		$this->wpdb->shouldReceive( 'get_col' )->once()->andReturn( array( '1' ) );
+		$this->wpdb->shouldReceive( 'get_row' )->once()->andReturn(
+			array(
+				'id' => '1', 'title' => 'Assigned form', 'slug' => 'assigned-form', 'is_active' => '1',
+				'retention_days' => '90', 'legal_basis' => 'contract', 'encrypted_dek' => null,
+				'dek_iv' => null, 'deletion_pending' => '0',
+			)
+		);
+		$this->wpdb->shouldReceive( 'get_results' )->once()->andReturnUsing(
+			function ( string $sql ): array {
+				$this->assertStringContainsString( 's.deletion_pending = %d', $sql );
+				$this->assertStringContainsString( 'f.deletion_pending = %d', $sql );
+				$this->assertStringContainsString( 's.is_read = %d', $sql );
+				$this->assertStringNotContainsString( 'encrypted_data', $sql );
+				return array();
+			}
+		);
+		$this->wpdb->shouldReceive( 'get_var' )->once()->andReturnUsing(
+			function ( string $sql ): string {
+				$this->assertStringContainsString( 's.deletion_pending = %d', $sql );
+				$this->assertStringContainsString( 'f.deletion_pending = %d', $sql );
+				$this->assertStringContainsString( 'COUNT(*)', $sql );
+				return '0';
+			}
+		);
+		Functions\when( 'get_transient' )->justReturn( false );
+		Functions\when( 'set_transient' )->justReturn( true );
+		Functions\when( 'wp_date' )->justReturn( '17.04.2026 10:00' );
+		Functions\when( 'get_option' )->justReturn( 'Y-m-d' );
+		$_GET = array( 'form_id' => '1', 'status' => 'new' );
+
+		$output = $this->capture_render( 20 );
+
+		$this->assertStringContainsString( 'Keine Einsendungen gefunden.', $output );
+		$this->assertStringNotContainsString( 'pending-child-row-901', $output );
+		$this->assertStringNotContainsString( 'pending-parent-row-902', $output );
+	}
+
 	// ------------------------------------------------------------------
 	// render — Supervisor sees all forms
 	// ------------------------------------------------------------------

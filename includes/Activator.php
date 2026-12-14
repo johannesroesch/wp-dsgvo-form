@@ -119,38 +119,8 @@ class Activator {
 			),
 		);
 
-		foreach ( $columns_by_table as $table => $additions ) {
-			if ( ! self::submission_table_exists( $table ) ) {
-				return;
-			}
-
-			$columns = $wpdb->get_results( "SHOW COLUMNS FROM `{$table}`", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Trusted table name from the WordPress prefix.
-			if ( ! is_array( $columns ) ) {
-				return;
-			}
-
-			$existing = array_column( $columns, 'Field' );
-			foreach ( $additions as $column => $definition ) {
-				if ( in_array( $column, $existing, true ) ) {
-					continue;
-				}
-
-				if ( false === $wpdb->query( "ALTER TABLE `{$table}` ADD COLUMN `{$column}` {$definition}" ) ) { // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table, column, and definition are constants/derived from a trusted local map.
-					return;
-				}
-			}
-		}
-
-		foreach ( $columns_by_table as $table => $additions ) {
-			$columns = $wpdb->get_results( "SHOW COLUMNS FROM `{$table}`", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Trusted table name from the WordPress prefix.
-			if ( ! is_array( $columns ) ) {
-				return;
-			}
-
-			$existing = array_column( $columns, 'Field' );
-			if ( array_diff( array_keys( $additions ), $existing ) ) {
-				return;
-			}
+		if ( ! self::migrate_schema_columns( $columns_by_table ) ) {
+			return;
 		}
 
 		update_option( 'wpdsgvo_deletion_schema_version', '1' );
@@ -179,14 +149,30 @@ class Activator {
 			),
 		);
 
+		if ( ! self::migrate_schema_columns( $columns_by_table ) ) {
+			return;
+		}
+
+		update_option( 'wpdsgvo_crypto_mac_schema_version', '1' );
+	}
+
+	/**
+	 * Adds and verifies schema columns before the caller sets its migration guard.
+	 *
+	 * @param array<string, array<string, string>> $columns_by_table Trusted table and column definitions.
+	 * @return bool Whether all required columns were verified.
+	 */
+	private static function migrate_schema_columns( array $columns_by_table ): bool {
+		global $wpdb;
+
 		foreach ( $columns_by_table as $table => $additions ) {
 			if ( ! self::submission_table_exists( $table ) ) {
-				return;
+				return false;
 			}
 
 			$columns = $wpdb->get_results( "SHOW COLUMNS FROM `{$table}`", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Trusted table name from the WordPress prefix.
 			if ( ! is_array( $columns ) ) {
-				return;
+				return false;
 			}
 
 			$existing = array_column( $columns, 'Field' );
@@ -195,8 +181,8 @@ class Activator {
 					continue;
 				}
 
-				if ( false === $wpdb->query( "ALTER TABLE `{$table}` ADD COLUMN `{$column}` {$definition}" ) ) { // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Trusted table and column definitions from a hardcoded local map.
-					return;
+				if ( false === $wpdb->query( "ALTER TABLE `{$table}` ADD COLUMN `{$column}` {$definition}" ) ) { // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table, column, and definition are constants/derived from trusted local maps.
+					return false;
 				}
 			}
 		}
@@ -204,16 +190,16 @@ class Activator {
 		foreach ( $columns_by_table as $table => $additions ) {
 			$columns = $wpdb->get_results( "SHOW COLUMNS FROM `{$table}`", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Trusted table name from the WordPress prefix.
 			if ( ! is_array( $columns ) ) {
-				return;
+				return false;
 			}
 
 			$existing = array_column( $columns, 'Field' );
 			if ( array_diff( array_keys( $additions ), $existing ) ) {
-				return;
+				return false;
 			}
 		}
 
-		update_option( 'wpdsgvo_crypto_mac_schema_version', '1' );
+		return true;
 	}
 
 	/**

@@ -907,7 +907,7 @@ class SubmissionTest extends TestCase {
 	public function test_from_row_maps_deletion_pending_marker(): void {
 		$wpdb = $this->mock_wpdb();
 		$wpdb->shouldReceive( 'get_row' )->twice()->andReturn(
-			array( 'id' => 1, 'form_id' => 2, 'deletion_pending' => '1' ),
+			array( 'id' => 1, 'form_id' => 2, 'deletion_pending' => '1', 'form_deletion_pending' => '1' ),
 			array( 'id' => 2, 'form_id' => 2 )
 		);
 
@@ -915,7 +915,9 @@ class SubmissionTest extends TestCase {
 		$legacy  = Submission::find( 2 );
 
 		$this->assertTrue( $pending->deletion_pending );
+		$this->assertTrue( $pending->form_deletion_pending );
 		$this->assertFalse( $legacy->deletion_pending );
+		$this->assertFalse( $legacy->form_deletion_pending );
 	}
 
 	// ──────────────────────────────────────────────────
@@ -1167,5 +1169,117 @@ class SubmissionTest extends TestCase {
 			->andReturn( '0' );
 
 		Submission::count_by_form_ids( [ 1, 2 ] );
+	}
+
+	/** @test */
+	public function test_single_form_default_list_preserves_projection_pending_filters_and_pagination_bindings(): void {
+		$query = 'SELECT s.id, s.form_id, s.submitted_at, s.is_read, s.expires_at, s.consent_text_version, s.consent_timestamp, s.email_lookup_hash, s.consent_locale, s.consent_version_id, s.is_restricted, s.deletion_pending, f.deletion_pending AS form_deletion_pending, s.crypto_version, s.crypto_mac, s.processed_by, s.processed_at FROM `wp_dsgvo_submissions` s INNER JOIN `wp_dsgvo_forms` f ON f.id = s.form_id WHERE s.form_id = %d AND s.deletion_pending = %d AND f.deletion_pending = %d AND s.is_restricted = %d AND s.is_read = %d ORDER BY s.submitted_at DESC LIMIT %d OFFSET %d';
+		$this->expect_prepared_query( 'get_results', $query, array( 17, 0, 0, 0, 0, 20, 40 ), array() );
+
+		$this->assertSame( array(), Submission::find_by_form_id( 17, 3, 100, false ) );
+	}
+
+	/** @test */
+	public function test_single_form_count_preserves_pending_restricted_and_unread_parameter_order(): void {
+		$query = 'SELECT COUNT(*) FROM `wp_dsgvo_submissions` s INNER JOIN `wp_dsgvo_forms` f ON f.id = s.form_id WHERE s.form_id = %d AND s.deletion_pending = %d AND f.deletion_pending = %d AND s.is_restricted = %d AND s.is_read = %d';
+		$this->expect_prepared_query( 'get_var', $query, array( 17, 0, 0, 0, 0 ), '4' );
+
+		$this->assertSame( 4, Submission::count_by_form_id( 17, false ) );
+	}
+
+	/** @test */
+	public function test_multi_form_default_list_preserves_projection_pending_filters_and_pagination_bindings(): void {
+		$query = 'SELECT s.id, s.form_id, s.submitted_at, s.is_read, s.expires_at, s.consent_text_version, s.consent_timestamp, s.email_lookup_hash, s.consent_locale, s.consent_version_id, s.is_restricted, s.deletion_pending, f.deletion_pending AS form_deletion_pending, s.crypto_version, s.crypto_mac, s.processed_by, s.processed_at FROM `wp_dsgvo_submissions` s INNER JOIN `wp_dsgvo_forms` f ON f.id = s.form_id WHERE s.form_id IN (%d,%d) AND s.deletion_pending = %d AND f.deletion_pending = %d AND s.is_restricted = %d AND s.is_read = %d ORDER BY s.submitted_at DESC LIMIT %d OFFSET %d';
+		$this->expect_prepared_query( 'get_results', $query, array( 17, 23, 0, 0, 0, 0, 20, 20 ), array() );
+
+		$this->assertSame( array(), Submission::find_by_form_ids( array( 17, 23 ), 2, 99, false ) );
+	}
+
+	/** @test */
+	public function test_multi_form_count_preserves_pending_restricted_and_unread_parameter_order(): void {
+		$query = 'SELECT COUNT(*) FROM `wp_dsgvo_submissions` s INNER JOIN `wp_dsgvo_forms` f ON f.id = s.form_id WHERE s.form_id IN (%d,%d) AND s.deletion_pending = %d AND f.deletion_pending = %d AND s.is_restricted = %d AND s.is_read = %d';
+		$this->expect_prepared_query( 'get_var', $query, array( 17, 23, 0, 0, 0, 0 ), '3' );
+
+		$this->assertSame( 3, Submission::count_by_form_ids( array( 17, 23 ), false ) );
+	}
+
+	/** @test */
+	public function test_single_form_pending_admin_list_selects_only_pending_status_metadata(): void {
+		$query = 'SELECT s.id, s.form_id, s.is_restricted, s.deletion_pending, f.deletion_pending AS form_deletion_pending FROM `wp_dsgvo_submissions` s INNER JOIN `wp_dsgvo_forms` f ON f.id = s.form_id WHERE s.form_id = %d AND (s.deletion_pending = %d OR f.deletion_pending = %d) AND s.is_restricted = %d ORDER BY s.submitted_at DESC LIMIT %d OFFSET %d';
+		$pending_row = array(
+			'id'                    => '29',
+			'form_id'               => '17',
+			'is_restricted'         => '0',
+			'deletion_pending'      => '0',
+			'form_deletion_pending' => '1',
+		);
+		$this->expect_prepared_query( 'get_results', $query, array( 17, 1, 1, 0, 20, 20 ), array( $pending_row ) );
+
+		$result = Submission::find_by_form_id( 17, 2, 100, false, false, true );
+
+		$this->assertCount( 1, $result );
+		$this->assertFalse( $result[0]->deletion_pending );
+		$this->assertTrue( $result[0]->form_deletion_pending );
+		$this->assertFalse( $result[0]->is_restricted );
+	}
+
+	/** @test */
+	public function test_multi_form_pending_admin_list_selects_only_pending_status_metadata(): void {
+		$query = 'SELECT s.id, s.form_id, s.is_restricted, s.deletion_pending, f.deletion_pending AS form_deletion_pending FROM `wp_dsgvo_submissions` s INNER JOIN `wp_dsgvo_forms` f ON f.id = s.form_id WHERE s.form_id IN (%d,%d) AND (s.deletion_pending = %d OR f.deletion_pending = %d) AND s.is_restricted = %d ORDER BY s.submitted_at DESC LIMIT %d OFFSET %d';
+		$pending_row = array(
+			'id'                    => '31',
+			'form_id'               => '23',
+			'is_restricted'         => '0',
+			'deletion_pending'      => '1',
+			'form_deletion_pending' => '0',
+		);
+		$this->expect_prepared_query( 'get_results', $query, array( 17, 23, 1, 1, 0, 20, 0 ), array( $pending_row ) );
+
+		$result = Submission::find_by_form_ids( array( 17, 23 ), 1, 20, true, false, true );
+
+		$this->assertCount( 1, $result );
+		$this->assertTrue( $result[0]->deletion_pending );
+		$this->assertFalse( $result[0]->form_deletion_pending );
+		$this->assertFalse( $result[0]->is_restricted );
+	}
+
+	/** @test */
+	public function test_single_form_pending_count_filters_to_unrestricted_child_or_parent_pending_rows(): void {
+		$query = 'SELECT COUNT(*) FROM `wp_dsgvo_submissions` s INNER JOIN `wp_dsgvo_forms` f ON f.id = s.form_id WHERE s.form_id = %d AND (s.deletion_pending = %d OR f.deletion_pending = %d) AND s.is_restricted = %d';
+		$this->expect_prepared_query( 'get_var', $query, array( 17, 1, 1, 0 ), '2' );
+
+		$this->assertSame( 2, Submission::count_by_form_id( 17, false, false, true ) );
+	}
+
+	/** @test */
+	public function test_multi_form_pending_count_filters_to_unrestricted_child_or_parent_pending_rows(): void {
+		$query = 'SELECT COUNT(*) FROM `wp_dsgvo_submissions` s INNER JOIN `wp_dsgvo_forms` f ON f.id = s.form_id WHERE s.form_id IN (%d,%d) AND (s.deletion_pending = %d OR f.deletion_pending = %d) AND s.is_restricted = %d';
+		$this->expect_prepared_query( 'get_var', $query, array( 17, 23, 1, 1, 0 ), '1' );
+
+		$this->assertSame( 1, Submission::count_by_form_ids( array( 17, 23 ), false, false, true ) );
+	}
+
+	/**
+	 * Expects an exact query template and positional %d parameter list.
+	 *
+	 * @param 'get_results'|'get_var' $reader Database read method.
+	 * @param string                 $template Expected SQL template passed to prepare().
+	 * @param array<int, int>        $values Expected prepared values.
+	 * @param mixed                  $result Fake read result.
+	 */
+	private function expect_prepared_query( string $reader, string $template, array $values, $result ): void {
+		$wpdb = $this->mock_wpdb();
+		$wpdb->shouldReceive( 'prepare' )->once()->withArgs(
+			function ( string $sql, ...$args ) use ( $template, $values ): bool {
+				$this->assertSame( $template, $sql );
+				$this->assertSame( $values, $args );
+				return true;
+			}
+		)->andReturn( 'PREPARED RECIPIENT QUERY' );
+		if ( 'get_results' === $reader ) {
+			$wpdb->shouldReceive( 'get_results' )->once()->with( 'PREPARED RECIPIENT QUERY', ARRAY_A )->andReturn( $result );
+			return;
+		}
+		$wpdb->shouldReceive( 'get_var' )->once()->with( 'PREPARED RECIPIENT QUERY' )->andReturn( $result );
 	}
 }

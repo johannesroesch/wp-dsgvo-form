@@ -250,9 +250,6 @@ class SubmissionListView {
 			</thead>
 			<tbody>
 				<?php foreach ( $submissions as $submission ) : ?>
-					<?php if ( $submission->deletion_pending || $submission->form_deletion_pending ) : ?>
-						<?php continue; ?>
-					<?php endif; ?>
 					<?php
 					$row_style = 'padding:0.75rem 1rem;border-bottom:1px solid #eee;';
 					if ( ! $submission->is_read ) {

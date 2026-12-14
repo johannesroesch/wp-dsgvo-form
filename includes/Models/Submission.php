@@ -121,29 +121,7 @@ class Submission {
 			: 's.id, s.form_id, s.submitted_at, s.is_read, s.expires_at, '
 				. 's.consent_text_version, s.consent_timestamp, s.email_lookup_hash, s.consent_locale, s.consent_version_id, s.is_restricted, s.deletion_pending, f.deletion_pending AS form_deletion_pending, s.crypto_version, s.crypto_mac, s.processed_by, s.processed_at';
 
-		$where  = array( 's.form_id = %d' );
-		$values = array( $form_id );
-		if ( $include_pending ) {
-			$where[] = '(s.deletion_pending = %d OR f.deletion_pending = %d)';
-			$where[] = 's.is_restricted = %d';
-			$values  = array_merge( $values, array( 1, 1, 0 ) );
-		} else {
-			$where[] = 's.deletion_pending = %d';
-			$where[] = 'f.deletion_pending = %d';
-			$values  = array_merge( $values, array( 0, 0 ) );
-		}
-
-		if ( ! $include_restricted && ! $include_pending ) {
-			$where[]  = 's.is_restricted = %d';
-			$values[] = 0;
-		}
-
-		if ( null !== $is_read && ! $include_pending ) {
-			$where[]  = 's.is_read = %d';
-			$values[] = (int) $is_read;
-		}
-
-		$where_clause = implode( ' AND ', $where );
+		[ $where_clause, $values ] = self::build_submission_where( $form_id, $is_read, $include_restricted, $include_pending );
 		$values[]     = $per_page;
 		$values[]     = $offset;
 
@@ -178,29 +156,7 @@ class Submission {
 		$table       = self::get_table_name();
 		$forms_table = Form::get_table_name();
 
-		$where  = array( 's.form_id = %d' );
-		$values = array( $form_id );
-		if ( $include_pending ) {
-			$where[] = '(s.deletion_pending = %d OR f.deletion_pending = %d)';
-			$where[] = 's.is_restricted = %d';
-			$values  = array_merge( $values, array( 1, 1, 0 ) );
-		} else {
-			$where[] = 's.deletion_pending = %d';
-			$where[] = 'f.deletion_pending = %d';
-			$values  = array_merge( $values, array( 0, 0 ) );
-		}
-
-		if ( ! $include_restricted && ! $include_pending ) {
-			$where[]  = 's.is_restricted = %d';
-			$values[] = 0;
-		}
-
-		if ( null !== $is_read && ! $include_pending ) {
-			$where[]  = 's.is_read = %d';
-			$values[] = (int) $is_read;
-		}
-
-		$where_clause = implode( ' AND ', $where );
+		[ $where_clause, $values ] = self::build_submission_where( $form_id, $is_read, $include_restricted, $include_pending );
 
 		// SEC-SQL-01: Query assembled from hardcoded fragments only; all user-facing values use %d placeholders.
 		$sql = "SELECT COUNT(*) FROM `{$table}` s INNER JOIN `{$forms_table}` f ON f.id = s.form_id WHERE {$where_clause}";
@@ -250,34 +206,7 @@ class Submission {
 			: 's.id, s.form_id, s.submitted_at, s.is_read, s.expires_at, '
 				. 's.consent_text_version, s.consent_timestamp, s.email_lookup_hash, s.consent_locale, s.consent_version_id, s.is_restricted, s.deletion_pending, f.deletion_pending AS form_deletion_pending, s.crypto_version, s.crypto_mac, s.processed_by, s.processed_at';
 
-		// SEC-SQL-01: Use %d placeholders for each form ID.
-		$id_placeholders = implode( ',', array_fill( 0, count( $form_ids ), '%d' ) );
-		$where           = array( "s.form_id IN ({$id_placeholders})" );
-		$values          = array_map( 'intval', $form_ids );
-		if ( $include_pending ) {
-			$where[]  = '(s.deletion_pending = %d OR f.deletion_pending = %d)';
-			$where[]  = 's.is_restricted = %d';
-			$values[] = 1;
-			$values[] = 1;
-			$values[] = 0;
-		} else {
-			$where[]  = 's.deletion_pending = %d';
-			$where[]  = 'f.deletion_pending = %d';
-			$values[] = 0;
-			$values[] = 0;
-		}
-
-		if ( ! $include_restricted && ! $include_pending ) {
-			$where[]  = 's.is_restricted = %d';
-			$values[] = 0;
-		}
-
-		if ( null !== $is_read && ! $include_pending ) {
-			$where[]  = 's.is_read = %d';
-			$values[] = (int) $is_read;
-		}
-
-		$where_clause = implode( ' AND ', $where );
+		[ $where_clause, $values ] = self::build_submission_where( $form_ids, $is_read, $include_restricted, $include_pending );
 		$values[]     = $per_page;
 		$values[]     = $offset;
 
@@ -316,9 +245,42 @@ class Submission {
 		$table       = self::get_table_name();
 		$forms_table = Form::get_table_name();
 
-		$id_placeholders = implode( ',', array_fill( 0, count( $form_ids ), '%d' ) );
-		$where           = array( "s.form_id IN ({$id_placeholders})" );
-		$values          = array_map( 'intval', $form_ids );
+		[ $where_clause, $values ] = self::build_submission_where( $form_ids, $is_read, $include_restricted, $include_pending );
+
+		// SEC-SQL-01: Query assembled from hardcoded fragments only; IN() uses %d placeholders per form ID.
+		$sql = "SELECT COUNT(*) FROM `{$table}` s INNER JOIN `{$forms_table}` f ON f.id = s.form_id WHERE {$where_clause}";
+
+		return (int) $wpdb->get_var(
+			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- $sql built from hardcoded table name and %d-only WHERE with IN(); safe by construction.
+			$wpdb->prepare( $sql, ...$values )
+		);
+	}
+
+	/**
+	 * Builds the shared form and visibility filters for submission lists and counts.
+	 *
+	 * @param int|int[] $form_ids          A form ID or an array of form IDs.
+	 * @param bool|null $is_read            Filter: true=read, false=unread, null=all.
+	 * @param bool      $include_restricted Include restricted submissions.
+	 * @param bool      $include_pending    Include only unrestricted pending submissions.
+	 * @return array{0: string, 1: array<int, int>} WHERE clause and values in placeholder order.
+	 */
+	private static function build_submission_where(
+		int|array $form_ids,
+		?bool $is_read,
+		bool $include_restricted,
+		bool $include_pending
+	): array {
+		if ( is_array( $form_ids ) ) {
+			// SEC-SQL-01: Use %d placeholders for each form ID.
+			$id_placeholders = implode( ',', array_fill( 0, count( $form_ids ), '%d' ) );
+			$where           = array( "s.form_id IN ({$id_placeholders})" );
+			$values          = array_map( 'intval', $form_ids );
+		} else {
+			$where  = array( 's.form_id = %d' );
+			$values = array( $form_ids );
+		}
+
 		if ( $include_pending ) {
 			$where[]  = '(s.deletion_pending = %d OR f.deletion_pending = %d)';
 			$where[]  = 's.is_restricted = %d';
@@ -342,15 +304,7 @@ class Submission {
 			$values[] = (int) $is_read;
 		}
 
-		$where_clause = implode( ' AND ', $where );
-
-		// SEC-SQL-01: Query assembled from hardcoded fragments only; IN() uses %d placeholders per form ID.
-		$sql = "SELECT COUNT(*) FROM `{$table}` s INNER JOIN `{$forms_table}` f ON f.id = s.form_id WHERE {$where_clause}";
-
-		return (int) $wpdb->get_var(
-			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- $sql built from hardcoded table name and %d-only WHERE with IN(); safe by construction.
-			$wpdb->prepare( $sql, ...$values )
-		);
+		return array( implode( ' AND ', $where ), $values );
 	}
 
 	/**

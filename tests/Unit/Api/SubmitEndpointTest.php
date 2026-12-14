@@ -938,12 +938,13 @@ class SubmitEndpointTest extends TestCase {
 	/**
 	 * @test
 	 * @security-relevant Malformed anti-abuse counter data fails closed before CAPTCHA or storage.
+	 * @dataProvider malformed_rate_counter_values
 	 */
-	public function test_malformed_rate_counter_returns_503_before_captcha_or_storage(): void {
+	public function test_malformed_rate_counter_returns_503_before_captcha_or_storage( $malformed_count ): void {
 		$form = $this->make_form( array( 'legal_basis' => 'consent', 'captcha_enabled' => true ) );
 		$this->encryption->shouldReceive( 'is_available' )->andReturn( true );
 		$this->configure_rate_limit_ip( '198.51.100.20' );
-		Functions\when( 'get_transient' )->alias( static fn ( string $key ) => str_starts_with( $key, 'dsgvo_form_' ) ? $form : array( 'invalid count' ) );
+		Functions\when( 'get_transient' )->alias( static fn ( string $key ) => str_starts_with( $key, 'dsgvo_form_' ) ? $form : $malformed_count );
 		Functions\when( 'wp_verify_nonce' )->justReturn( true );
 		Functions\when( 'current_time' )->justReturn( '2026-04-17 12:00:00' );
 		$this->mock_transactional_row_reads( $form );
@@ -967,6 +968,63 @@ class SubmitEndpointTest extends TestCase {
 		$this->assertInstanceOf( \WP_Error::class, $result );
 		$this->assertSame( 'rate_limit_unavailable', $result->get_error_code() );
 		$this->assertSame( 503, $result->get_error_data()['status'] );
+	}
+
+	/**
+	 * @return array<string, array{mixed}>
+	 */
+	public static function malformed_rate_counter_values(): array {
+		return array(
+			'array payload'       => array( array( 'not-a-count' ) ),
+			'float count'         => array( 2.5 ),
+			'negative integer'    => array( -1 ),
+			'boolean count'       => array( true ),
+			'nonnumeric string'   => array( 'two' ),
+		);
+	}
+
+	/**
+	 * @test
+	 * @security-relevant A failed storage COMMIT must not record a successful rate slot.
+	 */
+	public function test_storage_commit_failure_rolls_back_without_incrementing_rate_counter(): void {
+		$form = $this->setup_successful_flow( array( 'legal_basis' => 'consent' ) );
+		$this->configure_rate_limit_ip( '198.51.100.31' );
+		Functions\when( 'get_transient' )->alias(
+			static fn ( string $key ) => str_starts_with( $key, 'dsgvo_form_' ) ? $form : 2
+		);
+		Functions\expect( 'set_transient' )->never();
+		$this->notification->shouldNotReceive( 'notify' );
+		Functions\when( 'wp_verify_nonce' )->justReturn( true );
+		Functions\when( 'current_time' )->justReturn( '2026-12-14 12:00:00' );
+
+		$transaction_log = array();
+		$commit_count    = 0;
+		$GLOBALS['wpdb']->shouldReceive( 'query' )->andReturnUsing(
+			static function ( string $sql ) use ( &$transaction_log, &$commit_count ): bool {
+				$transaction_log[] = $sql;
+				if ( 'COMMIT' === $sql ) {
+					++$commit_count;
+					return 1 === $commit_count; // Preflight commits; storage commit fails.
+				}
+				return true;
+			}
+		);
+
+		$result = $this->endpoint->handle_submission( $this->make_request( array(
+			'form_id'            => 1,
+			'_wpnonce'           => 'valid',
+			'consent_given'      => true,
+			'consent_locale'     => 'de_DE',
+			'consent_version_id' => 1,
+			'fields'             => array( 'name' => 'Test' ),
+		) ) );
+
+		$this->assertInstanceOf( \WP_Error::class, $result );
+		$this->assertSame( 'save_failed', $result->get_error_code() );
+		$this->assertSame( 500, $result->get_error_data()['status'] );
+		$this->assertSame( 2, $commit_count );
+		$this->assertSame( array( 'START TRANSACTION', 'COMMIT', 'START TRANSACTION', 'COMMIT', 'ROLLBACK' ), $transaction_log );
 	}
 
 	// ──────────────────────────────────────────────────

@@ -405,7 +405,7 @@ class SubmitEndpoint {
 	 * @param array<string, mixed>   $sanitized_data Validated and sanitized values.
 	 * @param array<string, mixed>   $params         Original submitted request parameters.
 	 * @param array<string, mixed>   $snapshot       Form and consent snapshot from the post-nonce preflight.
-	 * @param array{key: string, count: int}|null $rate_limit_context Preflight rate context for consent-basis forms only.
+	 * @param array{key: string, count: mixed}|null $rate_limit_context Preflight rate context for consent-basis forms only.
 	 * @return Submission|\WP_Error Persisted submission or storage error.
 	 */
 	private function create_submission(
