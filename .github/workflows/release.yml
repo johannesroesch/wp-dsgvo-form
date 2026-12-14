@@ -4,134 +4,1269 @@ on:
   push:
     tags: ['v*.*.*']
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  release:
-    name: Build & Publish Release
+  build:
+    name: Build and guard release
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
-      contents: write
+      contents: read
+      checks: read
+      statuses: read
+      actions: read
+      pull-requests: read
+    outputs:
+      version: ${{ steps.guard.outputs.version }}
+      tag_name: ${{ steps.guard.outputs.tag_name }}
+      target_sha: ${{ steps.guard.outputs.target_sha }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout tagged source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - uses: shivammathur/setup-php@v2
+      - name: Set up PHP and Composer
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
         with:
           php-version: '8.2'
 
-      - uses: actions/setup-node@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24.15.0'
-          cache: 'npm'
+          cache: npm
 
-      - name: Install dependencies
+      - name: Install JavaScript dependencies without lifecycle scripts
+        run: npm ci --ignore-scripts
+
+      - name: Validate release gate and deterministic fixtures
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+          TARGET_SHA: ${{ github.sha }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
         run: |
-          npm ci
-          composer install --no-dev --optimize-autoloader
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/release_guard.py" <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+          from urllib.parse import urlparse
 
-      - name: Extract version from tag
-        id: version
-        run: echo "version=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
+          GITHUB_ACTIONS_APP = {"slug": "github-actions", "id": 15368}
+          SONAR_APP = {"slug": "sonarqubecloud", "id": 12526}
+          CI_WORKFLOW = ".github/workflows/ci.yml"
+          PLUGIN_CHECK_WORKFLOW = ".github/workflows/plugin-check.yml"
+          DEPENDENCY_REVIEW_WORKFLOW = ".github/workflows/dependency-review.yml"
 
-      - name: Build release
-        run: bin/build-release.sh --version ${{ steps.version.outputs.version }} --skip-install --output ./wp-dsgvo-form.zip
+          def action_requirement(workflow_path, event, head_branch, job_name):
+              return {
+                  "app": GITHUB_ACTIONS_APP,
+                  "source": {
+                      "path": workflow_path,
+                      "event": event,
+                      "head_branch": head_branch,
+                      "job_name": job_name,
+                  },
+              }
 
-      - name: Verify ZIP
+          MAIN_REQUIRED_CHECKS = {
+              "Build Verification": action_requirement(CI_WORKFLOW, "push", "main", "Build Verification"),
+              "PHPStan (Level 6)": action_requirement(CI_WORKFLOW, "push", "main", "PHPStan (Level 6)"),
+              "Plugin Check (WP 6.8)": action_requirement(PLUGIN_CHECK_WORKFLOW, "push", "main", "Plugin Check (WP 6.8)"),
+              "Plugin Check (WP 6.9)": action_requirement(PLUGIN_CHECK_WORKFLOW, "push", "main", "Plugin Check (WP 6.9)"),
+              "Plugin Check (WP 7.0)": action_requirement(PLUGIN_CHECK_WORKFLOW, "push", "main", "Plugin Check (WP 7.0)"),
+              "Plugin Check (WP 7.1)": action_requirement(PLUGIN_CHECK_WORKFLOW, "push", "main", "Plugin Check (WP 7.1)"),
+              "Plugin Check (WP 7.2)": action_requirement(PLUGIN_CHECK_WORKFLOW, "push", "main", "Plugin Check (WP 7.2)"),
+              "Dependency Audit": action_requirement(CI_WORKFLOW, "push", "main", "Dependency Audit"),
+              "Consent Text Regression": action_requirement(CI_WORKFLOW, "push", "main", "Consent Text Regression"),
+              "SonarCloud Code Analysis": {"app": SONAR_APP, "source": None},
+          }
+
+          def pr_required_checks(version):
+              name = "Dependency Review (CVE + Lizenz)"
+              return {
+                  name: action_requirement(
+                      DEPENDENCY_REVIEW_WORKFLOW, "pull_request", f"release/{version}", name
+                  )
+              }
+
+          FIXTURE_PR_REQUIRED_CHECKS = pr_required_checks("1.4.0")
+
+          VERSION_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+          RUN_ID_RE = re.compile(r"/actions/runs/(\d+)(?:/|$)")
+          ACTION_JOB_RE = re.compile(r"/actions/runs/(\d+)/job/(\d+)(?:/|$)")
+          ACTIVE_FIXTURE_SOURCE_LOOKUPS = None
+
+
+          class GateError(Exception):
+              pass
+
+
+          def git(*args, cwd="."):
+              result = subprocess.run(
+                  ["git", *args], cwd=cwd, text=True, stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE, check=False
+              )
+              if result.returncode:
+                  raise GateError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
+              return result.stdout.strip()
+
+
+          def version_from_tag(tag_name):
+              match = VERSION_RE.fullmatch(tag_name)
+              if not match:
+                  raise GateError("Tag must be strict vX.Y.Z (without leading zeroes or suffixes)")
+              return ".".join(match.groups())
+
+
+          def validate_git(tag_name, target_sha, repo="."):
+              version = version_from_tag(tag_name)
+              tag_ref = f"refs/tags/{tag_name}"
+              if git("cat-file", "-t", tag_ref, cwd=repo) != "tag":
+                  raise GateError("Release tag must be annotated")
+              peeled_sha = git("rev-parse", f"{tag_ref}^{{commit}}", cwd=repo)
+              if peeled_sha != target_sha:
+                  raise GateError("Tag target does not match the release event commit")
+              try:
+                  git("merge-base", "--is-ancestor", peeled_sha, "refs/remotes/origin/main", cwd=repo)
+              except GateError as error:
+                  raise GateError("Release target is not reachable from origin/main") from error
+
+              main_file = Path(repo) / "wp-dsgvo-form.php"
+              source = main_file.read_text(encoding="utf-8")
+              header = re.search(r"^\s*\*\s*Version:\s*([^\s]+)\s*$", source, re.MULTILINE)
+              constant = re.search(
+                  r"define\s*\(\s*['\"]WPDSGVO_VERSION['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*\)",
+                  source,
+              )
+              if not header or header.group(1) != version:
+                  raise GateError("Tag version does not match the plugin header")
+              if not constant or constant.group(1) != version:
+                  raise GateError("Tag version does not match WPDSGVO_VERSION")
+              return version
+
+
+          def validate_release_pr(pulls, target_sha, version, repository):
+              expected_branch = f"release/{version}"
+              for pull in flatten_pages(pulls):
+                  head = pull.get("head") or {}
+                  head_repo = head.get("repo") or {}
+                  head_sha = head.get("sha") or ""
+                  if (
+                      pull.get("state") == "closed"
+                      and pull.get("merged_at")
+                      and (pull.get("base") or {}).get("ref") == "main"
+                      and pull.get("merge_commit_sha") == target_sha
+                      and head.get("ref") == expected_branch
+                      and re.fullmatch(r"[0-9a-fA-F]{40}", head_sha)
+                      and head_repo.get("full_name", repository).lower() == repository.lower()
+                  ):
+                      return head_sha.lower()
+              raise GateError(
+                  f"No merged {expected_branch} pull request to main has this exact merge commit"
+              )
+
+
+          def flatten_pages(value, key=None):
+              if isinstance(value, list):
+                  result = []
+                  for page in value:
+                      result.extend(flatten_pages(page, key))
+                  return result
+              if isinstance(value, dict):
+                  if key and isinstance(value.get(key), list):
+                      return value[key]
+                  if key is None:
+                      return [value]
+              raise GateError("GitHub API returned an unexpected paginated response shape")
+
+
+          def run_id_from_check(check):
+              match = RUN_ID_RE.search(check.get("details_url") or "")
+              return match.group(1) if match else None
+
+
+          def run_job_ids_from_check(check):
+              match = ACTION_JOB_RE.search(check.get("details_url") or "")
+              return (match.group(1), match.group(2)) if match else (None, None)
+
+
+          def canonical_workflow_path(path):
+              return (path or "").split("@", 1)[0]
+
+
+          def has_expected_source(check, requirement, expected_head_sha, repository,
+                                 run_lookup, job_lookup):
+              source = requirement.get("source")
+              if source is None:
+                  return True
+              run_id, job_id = run_job_ids_from_check(check)
+              if not run_id or not job_id:
+                  return False
+              run = run_lookup(run_id)
+              job = job_lookup(job_id)
+              if (
+                  str(run.get("id", "")) != run_id
+                  or canonical_workflow_path(run.get("path")) != source["path"]
+                  or run.get("event") != source["event"]
+                  or run.get("head_branch") != source["head_branch"]
+                  or str(run.get("head_sha", "")).lower() != expected_head_sha.lower()
+                  or str(job.get("id", "")) != job_id
+                  or str(job.get("run_id", "")) != run_id
+                  or job.get("name") != source["job_name"]
+              ):
+                  return False
+              job_head_sha = job.get("head_sha")
+              if job_head_sha and job_head_sha.lower() != expected_head_sha.lower():
+                  return False
+              check_run_url = job.get("check_run_url")
+              if check_run_url:
+                  parsed_check_url = urlparse(check_run_url)
+                  expected_check_path = f"/repos/{repository}/check-runs/{check.get('id')}"
+                  if (
+                      parsed_check_url.scheme != "https"
+                      or parsed_check_url.netloc != "api.github.com"
+                      or parsed_check_url.path.rstrip("/") != expected_check_path
+                  ):
+                      return False
+              return True
+
+
+          def check_sort_key(check):
+              return (check.get("started_at") or check.get("created_at") or "", int(check.get("id") or 0))
+
+
+          def status_sort_key(status):
+              return (status.get("created_at") or "", int(status.get("id") or 0))
+
+
+          def app_identity(check):
+              app = check.get("app") or {}
+              try:
+                  app_id = int(app.get("id"))
+              except (TypeError, ValueError):
+                  app_id = None
+              return (app.get("slug"), app_id)
+
+
+          def validate_checks(check_pages, status_pages, current_run_id, run_lookup,
+                              required_checks, expected_head_sha, only_required_names=False,
+                              job_lookup=None, repository="example/repo"):
+              checks = flatten_pages(check_pages, "check_runs")
+              statuses = flatten_pages(status_pages)
+              latest_checks = {}
+              latest_required_checks = {}
+              source_run_lookup = run_lookup
+              if job_lookup is None:
+                  if ACTIVE_FIXTURE_SOURCE_LOOKUPS is None:
+                      raise GateError("Actions job provenance lookup is unavailable")
+                  source_run_lookup, job_lookup = ACTIVE_FIXTURE_SOURCE_LOOKUPS
+              for check in checks:
+                  name = check.get("name", "")
+                  if only_required_names and name not in required_checks:
+                      continue
+                  check_head_sha = check.get("head_sha")
+                  if check_head_sha and check_head_sha.lower() != expected_head_sha.lower():
+                      raise GateError(
+                          f"Check {name!r} belongs to {check_head_sha}, not expected {expected_head_sha}"
+                      )
+                  identity = app_identity(check)
+                  app_slug = identity[0] or f"id:{identity[1] or 'unknown'}"
+                  run_id = run_id_from_check(check)
+                  if app_slug == "github-actions" and run_id == str(current_run_id):
+                      continue
+                  key = (name, identity)
+                  required = required_checks.get(name)
+                  required_app = required.get("app") if required else None
+                  if required and identity == (required_app["slug"], required_app["id"]):
+                      if not has_expected_source(
+                          check, required, expected_head_sha, repository,
+                          source_run_lookup, job_lookup,
+                      ):
+                          # A same-name check from another workflow cannot satisfy or replace this proof.
+                          continue
+                      if key not in latest_required_checks or check_sort_key(check) > check_sort_key(latest_required_checks[key]):
+                          latest_required_checks[key] = check
+                      continue
+                  if key not in latest_checks or check_sort_key(check) > check_sort_key(latest_checks[key]):
+                      latest_checks[key] = check
+
+              latest_statuses = {}
+              for status in statuses:
+                  target = status.get("target_url") or ""
+                  target_run = RUN_ID_RE.search(target)
+                  if target_run and target_run.group(1) == str(current_run_id):
+                      continue
+                  context = status.get("context", "")
+                  if context not in latest_statuses or status_sort_key(status) > status_sort_key(latest_statuses[context]):
+                      latest_statuses[context] = status
+
+              missing = sorted(
+                  name for name, requirement in required_checks.items()
+                  if (name, (requirement["app"]["slug"], requirement["app"]["id"]))
+                  not in latest_required_checks
+              )
+              if missing:
+                  raise GateError(
+                      "Missing required check runs from expected apps: " + ", ".join(missing)
+                  )
+
+              allowed_other_conclusions = {"success", "neutral", "skipped"}
+              for (name, identity), check in sorted(latest_required_checks.items()):
+                  app_slug = identity[0] or f"id:{identity[1] or 'unknown'}"
+                  if check.get("status") != "completed" or check.get("conclusion") != "success":
+                      raise GateError(
+                          f"Required check {name!r} from {app_slug} must be completed/success; "
+                          f"got status={check.get('status')!r}, conclusion={check.get('conclusion')!r}"
+                      )
+
+              for (name, identity), check in sorted(latest_checks.items()):
+                  app_slug = identity[0] or f"id:{identity[1] or 'unknown'}"
+                  status = check.get("status")
+                  conclusion = check.get("conclusion")
+                  if status != "completed":
+                      raise GateError(f"Check {name!r} ({app_slug}) is not completed: {status!r}")
+                  if conclusion in allowed_other_conclusions:
+                      continue
+
+                  # This is the sole approved non-green exception. The check name alone is not proof.
+                  run_id = run_id_from_check(check)
+                  if (
+                      name not in required_checks
+                      and app_slug == "github-actions"
+                      and conclusion == "failure"
+                      and run_id
+                  ):
+                      run = run_lookup(run_id)
+                      if (
+                          run.get("path") == "dynamic/dependabot/dependabot-updates"
+                          and run.get("event") == "dynamic"
+                      ):
+                          print(f"Approved maintenance exception: Dependabot run {run_id}")
+                          continue
+                  raise GateError(
+                      f"Check {name!r} ({app_slug}) is not allowed: "
+                      f"status={status!r}, conclusion={conclusion!r}"
+                  )
+
+              # No legacy statuses is valid. If contexts exist, only each context's latest state counts.
+              for context, status in sorted(latest_statuses.items()):
+                  if status.get("state") != "success":
+                      raise GateError(
+                          f"Legacy status {context!r} is not successful: {status.get('state')!r}"
+                      )
+
+
+          def validate_all(tag_name, target_sha, pulls, check_pages, status_pages,
+                           pr_check_lookup, current_run_id, run_lookup, repository,
+                           job_lookup=None, repo="."):
+              version = validate_git(tag_name, target_sha, repo)
+              pr_head_sha = validate_release_pr(pulls, target_sha, version, repository)
+              pr_check_pages = pr_check_lookup(pr_head_sha)
+              validate_checks(
+                  check_pages, status_pages, current_run_id, run_lookup,
+                  MAIN_REQUIRED_CHECKS, target_sha,
+                  job_lookup=job_lookup, repository=repository,
+              )
+              validate_checks(
+                  pr_check_pages, [], current_run_id, run_lookup,
+                  pr_required_checks(version), pr_head_sha, only_required_names=True,
+                  job_lookup=job_lookup, repository=repository,
+              )
+              return version
+
+
+          def success_checks(head_sha):
+              required = dict(MAIN_REQUIRED_CHECKS)
+              return [
+                  {
+                      "id": index + 1,
+                      "name": name,
+                      "head_sha": head_sha,
+                      "status": "completed",
+                      "conclusion": "success",
+                      "created_at": "2026-12-11T12:00:00Z",
+                      "started_at": "2026-12-11T12:00:00Z",
+                      "app": {"id": requirement["app"]["id"], "slug": requirement["app"]["slug"]},
+                      "details_url": (
+                          f"https://github.com/example/repo/actions/runs/{10000 + index}/job/{20000 + index}"
+                      ),
+                  }
+                  for index, (name, requirement) in enumerate(sorted(required.items()))
+              ]
+
+
+          def success_pr_checks(head_sha):
+              name, requirement = next(iter(FIXTURE_PR_REQUIRED_CHECKS.items()))
+              return [{
+                  "check_runs": [{
+                      "id": 8001,
+                      "name": name,
+                      "head_sha": head_sha,
+                      "status": "completed",
+                      "conclusion": "success",
+                      "created_at": "2026-12-11T12:00:00Z",
+                      "started_at": "2026-12-11T12:00:00Z",
+                      "app": {
+                          "id": requirement["app"]["id"],
+                          "slug": requirement["app"]["slug"],
+                      },
+                      "details_url": "https://github.com/example/repo/actions/runs/8001/job/8002",
+                  }]
+              }]
+
+
+          def fixture_source_cache(check_pages, required_checks, expected_head_sha, repository="example/repo"):
+              runs = {}
+              jobs = {}
+              for check in flatten_pages(check_pages, "check_runs"):
+                  requirement = required_checks.get(check.get("name", ""))
+                  if not requirement or app_identity(check) != (
+                      requirement["app"]["slug"], requirement["app"]["id"]
+                  ):
+                      continue
+                  source = requirement.get("source")
+                  if source is None:
+                      continue
+                  run_id, job_id = run_job_ids_from_check(check)
+                  if not run_id or not job_id:
+                      continue
+                  runs[run_id] = {
+                      "id": int(run_id),
+                      "path": source["path"],
+                      "event": source["event"],
+                      "head_branch": source["head_branch"],
+                      "head_sha": expected_head_sha,
+                  }
+                  jobs[job_id] = {
+                      "id": int(job_id),
+                      "run_id": int(run_id),
+                      "name": source["job_name"],
+                      "head_sha": expected_head_sha,
+                      "check_run_url": (
+                          f"https://api.github.com/repos/{repository}/check-runs/{check.get('id')}"
+                      ),
+                  }
+              return runs, jobs
+
+
+          def fixture_pull(sha, version="1.4.0", head_sha=None):
+              return {
+                  "state": "closed",
+                  "merged_at": "2026-12-11T12:00:00Z",
+                  "base": {"ref": "main"},
+                  "head": {
+                      "ref": f"release/{version}",
+                      "sha": head_sha or "b" * 40,
+                      "repo": {"full_name": "example/repo"},
+                  },
+                  "merge_commit_sha": sha,
+              }
+
+
+          def make_fixture_repo(root, version="1.4.0", annotated=True, target_on_main=True,
+                                constant_version=None):
+              repo = Path(root)
+              repo.mkdir(parents=True, exist_ok=True)
+              git("init", "-b", "main", cwd=str(repo))
+              git("config", "user.email", "fixture@example.invalid", cwd=str(repo))
+              git("config", "user.name", "Release fixture", cwd=str(repo))
+              (repo / "wp-dsgvo-form.php").write_text(
+                  f"<?php\n/**\n * Version: {version}\n */\n"
+                  f"define( 'WPDSGVO_VERSION', '{constant_version or version}' );\n",
+                  encoding="utf-8",
+              )
+              git("add", "wp-dsgvo-form.php", cwd=str(repo))
+              git("commit", "-m", "fixture release", cwd=str(repo))
+              target = git("rev-parse", "HEAD", cwd=str(repo))
+              main = target
+              if not target_on_main:
+                  git("checkout", "--orphan", "other", cwd=str(repo))
+                  (repo / "wp-dsgvo-form.php").write_text(
+                      f"<?php\n/**\n * Version: {version}\n */\n"
+                      f"define( 'WPDSGVO_VERSION', '{version}' );\n",
+                      encoding="utf-8",
+                  )
+                  git("add", "wp-dsgvo-form.php", cwd=str(repo))
+                  git("commit", "-m", "off-main fixture", cwd=str(repo))
+                  target = git("rev-parse", "HEAD", cwd=str(repo))
+                  git("checkout", "main", cwd=str(repo))
+              git("update-ref", "refs/remotes/origin/main", main, cwd=str(repo))
+              if annotated:
+                  git("tag", "-a", "v1.4.0", "-m", "fixture", target, cwd=str(repo))
+              else:
+                  git("tag", "v1.4.0", target, cwd=str(repo))
+              return str(repo), target
+
+
+          def run_fixtures():
+              with tempfile.TemporaryDirectory(prefix="release-guard-fixture-") as temporary:
+                  repo, sha = make_fixture_repo(Path(temporary) / "good")
+                  pr_head_sha = "b" * 40
+                  checks = success_checks(sha)
+                  pr_checks = success_pr_checks(pr_head_sha)
+                  main_source_runs, main_source_jobs = fixture_source_cache(
+                      [{"check_runs": checks}], MAIN_REQUIRED_CHECKS, sha
+                  )
+                  pr_source_runs, pr_source_jobs = fixture_source_cache(
+                      pr_checks, FIXTURE_PR_REQUIRED_CHECKS, pr_head_sha
+                  )
+                  source_runs = {**main_source_runs, **pr_source_runs}
+                  source_jobs = {**main_source_jobs, **pr_source_jobs}
+
+                  def fixture_source_run_lookup(run_id):
+                      if str(run_id) not in source_runs:
+                          raise GateError(f"Fixture Actions run {run_id} is missing")
+                      return source_runs[str(run_id)]
+
+                  def fixture_source_job_lookup(job_id):
+                      if str(job_id) not in source_jobs:
+                          raise GateError(f"Fixture Actions job {job_id} is missing")
+                      return source_jobs[str(job_id)]
+
+                  global ACTIVE_FIXTURE_SOURCE_LOOKUPS
+                  ACTIVE_FIXTURE_SOURCE_LOOKUPS = (fixture_source_run_lookup, fixture_source_job_lookup)
+                  version = validate_all(
+                      "v1.4.0", sha, [fixture_pull(sha, head_sha=pr_head_sha)],
+                      [{"check_runs": checks}], [], lambda requested_sha: (
+                          pr_checks if requested_sha == pr_head_sha else []
+                      ), "9999", lambda _run_id: {}, "example/repo", repo=repo,
+                  )
+                  assert version == "1.4.0"
+                  print("PASS annotated tag + version + main + merged PR + expected-app Main checks + exact PR-head Dependency Review")
+
+                  def rejects(label, callback):
+                      try:
+                          callback()
+                      except GateError:
+                          print(f"PASS rejects {label}")
+                      else:
+                          raise AssertionError(f"fixture should reject {label}")
+
+                  def make_main_check(name, check_id, run_id, job_id, conclusion, timestamp):
+                      requirement = MAIN_REQUIRED_CHECKS[name]
+                      return {
+                          "id": check_id,
+                          "name": name,
+                          "head_sha": sha,
+                          "status": "completed",
+                          "conclusion": conclusion,
+                          "created_at": timestamp,
+                          "started_at": timestamp,
+                          "app": dict(requirement["app"]),
+                          "details_url": f"https://github.com/example/repo/actions/runs/{run_id}/job/{job_id}",
+                      }
+
+                  def seed_main_source(check, path=None, event=None, head_branch=None,
+                                      run_head_sha=None, job_name=None, job_head_sha=None,
+                                      check_url_id=None):
+                      requirement = MAIN_REQUIRED_CHECKS[check["name"]]
+                      expected_source = requirement["source"]
+                      source_run_id, source_job_id = run_job_ids_from_check(check)
+                      source_runs[source_run_id] = {
+                          "id": int(source_run_id),
+                          "path": path or expected_source["path"],
+                          "event": event or expected_source["event"],
+                          "head_branch": head_branch or expected_source["head_branch"],
+                          "head_sha": run_head_sha or sha,
+                      }
+                      source_jobs[source_job_id] = {
+                          "id": int(source_job_id),
+                          "run_id": int(source_run_id),
+                          "name": job_name or expected_source["job_name"],
+                          "head_sha": job_head_sha or sha,
+                          "check_run_url": (
+                              f"https://api.github.com/repos/example/repo/check-runs/"
+                              f"{check_url_id if check_url_id is not None else check['id']}"
+                          ),
+                      }
+                      return source_run_id, source_job_id
+
+                  light_repo, light_sha = make_fixture_repo(Path(temporary) / "light", annotated=False)
+                  rejects("lightweight tag", lambda: validate_git("v1.4.0", light_sha, light_repo))
+
+                  off_repo, off_sha = make_fixture_repo(
+                      Path(temporary) / "off-main", target_on_main=False
+                  )
+                  rejects("off-main target", lambda: validate_git("v1.4.0", off_sha, off_repo))
+                  rejects("strict tag version", lambda: version_from_tag("v1.4.0-rc.1"))
+                  rejects("leading zero in tag version", lambda: version_from_tag("v01.4.0"))
+
+                  mismatch_repo, mismatch_sha = make_fixture_repo(
+                      Path(temporary) / "mismatch", version="1.3.9"
+                  )
+                  rejects("version mismatch", lambda: validate_git("v1.4.0", mismatch_sha, mismatch_repo))
+                  constant_repo, constant_sha = make_fixture_repo(
+                      Path(temporary) / "constant-mismatch", constant_version="1.3.9"
+                  )
+                  rejects(
+                      "WPDSGVO_VERSION constant mismatch",
+                      lambda: validate_git("v1.4.0", constant_sha, constant_repo),
+                  )
+                  rejects(
+                      "no merged release PR",
+                      lambda: validate_release_pr([], sha, "1.4.0", "example/repo"),
+                  )
+                  rejects(
+                      "wrong release branch",
+                      lambda: validate_release_pr(
+                          [{**fixture_pull(sha), "head": {
+                              **fixture_pull(sha, head_sha=pr_head_sha)["head"],
+                              "ref": "release/1.3.9",
+                          }}],
+                          sha, "1.4.0", "example/repo",
+                      ),
+                  )
+                  rejects(
+                      "release PR with a different merge commit",
+                      lambda: validate_release_pr(
+                          [fixture_pull("d" * 40, head_sha=pr_head_sha)],
+                          sha, "1.4.0", "example/repo",
+                      ),
+                  )
+
+                  missing = [item for item in checks if item["name"] != "SonarCloud Code Analysis"]
+                  rejects(
+                      "missing required check",
+                      lambda: validate_checks(
+                          [{"check_runs": missing}], [], "9999", lambda _id: {},
+                          MAIN_REQUIRED_CHECKS, sha,
+                      ),
+                  )
+
+                  missing_audit = [item for item in checks if item["name"] != "Dependency Audit"]
+                  rejects(
+                      "missing required Dependency Audit",
+                      lambda: validate_checks(
+                          [{"check_runs": missing_audit}], [], "9999", lambda _id: {},
+                          MAIN_REQUIRED_CHECKS, sha,
+                      ),
+                  )
+                  missing_consent = [item for item in checks if item["name"] != "Consent Text Regression"]
+                  rejects(
+                      "missing required Consent Text Regression",
+                      lambda: validate_checks(
+                          [{"check_runs": missing_consent}], [], "9999", lambda _id: {},
+                          MAIN_REQUIRED_CHECKS, sha,
+                      ),
+                  )
+
+                  wrong_source_success = make_main_check(
+                      "Dependency Audit", 7003, 97003, 97004, "success", "2026-12-11T15:00:00Z"
+                  )
+                  seed_main_source(wrong_source_success, path=PLUGIN_CHECK_WORKFLOW)
+                  authentic_audit_failure = [dict(item) for item in checks]
+                  audit_failure = next(
+                      item for item in authentic_audit_failure if item["name"] == "Dependency Audit"
+                  )
+                  audit_failure["conclusion"] = "failure"
+                  rejects(
+                      "later same-name success from wrong workflow cannot hide authentic audit failure",
+                      lambda: validate_checks(
+                          [{"check_runs": authentic_audit_failure + [wrong_source_success]}],
+                          [], "9999", lambda _id: {}, MAIN_REQUIRED_CHECKS, sha,
+                      ),
+                  )
+                  rejects(
+                      "later same-name success from wrong workflow cannot fill missing audit proof",
+                      lambda: validate_checks(
+                          [{"check_runs": missing_audit + [wrong_source_success]}],
+                          [], "9999", lambda _id: {}, MAIN_REQUIRED_CHECKS, sha,
+                      ),
+                  )
+
+                  audit_retry = make_main_check(
+                      "Dependency Audit", 7004, 97005, 97006, "success", "2026-12-11T16:00:00Z"
+                  )
+                  seed_main_source(audit_retry)
+                  rejects_or_allows = [dict(item) for item in checks]
+                  next(item for item in rejects_or_allows if item["name"] == "Dependency Audit")["conclusion"] = "failure"
+                  validate_checks(
+                      [{"check_runs": rejects_or_allows + [audit_retry]}], [], "9999", lambda _id: {},
+                      MAIN_REQUIRED_CHECKS, sha,
+                  )
+                  print("PASS later retry from the same authentic workflow/app/job source supersedes old failure")
+
+                  fake_job = make_main_check(
+                      "Dependency Audit", 7005, 97007, 97008, "success", "2026-12-11T17:00:00Z"
+                  )
+                  seed_main_source(fake_job, job_name="Unrelated Job Name")
+                  rejects(
+                      "wrong Actions job name cannot satisfy Dependency Audit",
+                      lambda: validate_checks(
+                          [{"check_runs": missing_audit + [fake_job]}], [], "9999", lambda _id: {},
+                          MAIN_REQUIRED_CHECKS, sha,
+                      ),
+                  )
+
+                  fake_check_link = make_main_check(
+                      "Dependency Audit", 7006, 97009, 97010, "success", "2026-12-11T18:00:00Z"
+                  )
+                  seed_main_source(fake_check_link, check_url_id=999999)
+                  rejects(
+                      "Actions job check_run_url must point to this CheckRun id",
+                      lambda: validate_checks(
+                          [{"check_runs": missing_audit + [fake_check_link]}], [], "9999", lambda _id: {},
+                          MAIN_REQUIRED_CHECKS, sha,
+                      ),
+                  )
+
+                  wrong_origin_head = make_main_check(
+                      "Dependency Audit", 7007, 97011, 97012, "success", "2026-12-11T19:00:00Z"
+                  )
+                  seed_main_source(wrong_origin_head, run_head_sha="e" * 40)
+                  rejects(
+                      "Actions run from a different origin head cannot satisfy Dependency Audit",
+                      lambda: validate_checks(
+                          [{"check_runs": missing_audit + [wrong_origin_head]}], [], "9999", lambda _id: {},
+                          MAIN_REQUIRED_CHECKS, sha,
+                      ),
+                  )
+                  rejects(
+                      "missing required Dependency Review",
+                      lambda: validate_checks(
+                          [], [], "9999", lambda _id: {}, FIXTURE_PR_REQUIRED_CHECKS,
+                          pr_head_sha, only_required_names=True,
+                      ),
+                  )
+
+                  fake_audit = [item for item in checks if item["name"] != "Dependency Audit"]
+                  fake_audit.append({
+                      **checks[0], "id": 7001, "name": "Dependency Audit",
+                      "app": {"id": 777, "slug": "wrong-app"},
+                  })
+                  rejects(
+                      "wrong-app same-name substitute cannot satisfy Dependency Audit",
+                      lambda: validate_checks(
+                          [{"check_runs": fake_audit}], [], "9999", lambda _id: {},
+                          MAIN_REQUIRED_CHECKS, sha,
+                      ),
+                  )
+
+                  fake_sonar = [item for item in checks if item["name"] != "SonarCloud Code Analysis"]
+                  fake_sonar.append({
+                      **checks[0], "id": 7002, "name": "SonarCloud Code Analysis",
+                      "app": GITHUB_ACTIONS_APP,
+                  })
+                  rejects(
+                      "wrong-app same-name substitute cannot satisfy SonarCloud",
+                      lambda: validate_checks(
+                          [{"check_runs": fake_sonar}], [], "9999", lambda _id: {},
+                          MAIN_REQUIRED_CHECKS, sha,
+                      ),
+                  )
+
+                  fake_review = success_pr_checks(pr_head_sha)[0]["check_runs"][0]
+                  fake_review = {**fake_review, "app": {"id": 777, "slug": "wrong-app"}}
+                  rejects(
+                      "wrong-app same-name substitute cannot satisfy Dependency Review",
+                      lambda: validate_checks(
+                          [{"check_runs": [fake_review]}], [], "9999", lambda _id: {},
+                          FIXTURE_PR_REQUIRED_CHECKS, pr_head_sha, only_required_names=True,
+                      ),
+                  )
+                  wrong_workflow_review = {
+                      **success_pr_checks(pr_head_sha)[0]["check_runs"][0],
+                      "id": 8020,
+                      "details_url": "https://github.com/example/repo/actions/runs/97101/job/97102",
+                  }
+                  source_runs["97101"] = {
+                      "id": 97101,
+                      "path": CI_WORKFLOW,
+                      "event": "pull_request",
+                      "head_branch": "release/1.4.0",
+                      "head_sha": pr_head_sha,
+                  }
+                  source_jobs["97102"] = {
+                      "id": 97102,
+                      "run_id": 97101,
+                      "name": wrong_workflow_review["name"],
+                      "head_sha": pr_head_sha,
+                      "check_run_url": "https://api.github.com/repos/example/repo/check-runs/8020",
+                  }
+                  rejects(
+                      "same-name Dependency Review from the wrong workflow cannot satisfy PR proof",
+                      lambda: validate_checks(
+                          [{"check_runs": [wrong_workflow_review]}], [], "9999", lambda _id: {},
+                          FIXTURE_PR_REQUIRED_CHECKS, pr_head_sha, only_required_names=True,
+                      ),
+                  )
+                  wrong_head_review = success_pr_checks("c" * 40)
+                  rejects(
+                      "Dependency Review from a different PR head",
+                      lambda: validate_checks(
+                          wrong_head_review, [], "9999", lambda _id: {},
+                          FIXTURE_PR_REQUIRED_CHECKS, pr_head_sha, only_required_names=True,
+                      ),
+                  )
+                  rejects(
+                      "review proof from another PR head is not fetched for matched PR",
+                      lambda: validate_all(
+                          "v1.4.0", sha, [fixture_pull(sha, head_sha=pr_head_sha)],
+                           [{"check_runs": checks}], [],
+                           lambda requested_sha: wrong_head_review if requested_sha == pr_head_sha else pr_checks,
+                           "9999", lambda _run_id: {}, "example/repo", repo=repo,
+                      ),
+                  )
+
+                  for conclusion in ("neutral", "skipped"):
+                      audit_non_success = [dict(item) for item in checks]
+                      next(item for item in audit_non_success if item["name"] == "Dependency Audit")["conclusion"] = conclusion
+                      rejects(
+                          f"Dependency Audit {conclusion} conclusion",
+                          lambda items=audit_non_success: validate_checks(
+                              [{"check_runs": items}], [], "9999", lambda _id: {},
+                              MAIN_REQUIRED_CHECKS, sha,
+                          ),
+                      )
+                      review_non_success = success_pr_checks(pr_head_sha)[0]["check_runs"]
+                      review_non_success[0]["conclusion"] = conclusion
+                      rejects(
+                          f"Dependency Review {conclusion} conclusion",
+                          lambda items=review_non_success: validate_checks(
+                              [{"check_runs": items}], [], "9999", lambda _id: {},
+                              FIXTURE_PR_REQUIRED_CHECKS, pr_head_sha, only_required_names=True,
+                          ),
+                      )
+                      consent_non_success = [dict(item) for item in checks]
+                      next(
+                          item for item in consent_non_success
+                          if item["name"] == "Consent Text Regression"
+                      )["conclusion"] = conclusion
+                      rejects(
+                          f"Consent Text Regression {conclusion} conclusion",
+                          lambda items=consent_non_success: validate_checks(
+                              [{"check_runs": items}], [], "9999", lambda _id: {},
+                              MAIN_REQUIRED_CHECKS, sha,
+                          ),
+                      )
+
+                  pending_audit = [dict(item) for item in checks]
+                  audit_pending = next(item for item in pending_audit if item["name"] == "Dependency Audit")
+                  audit_pending["status"] = "in_progress"
+                  audit_pending["conclusion"] = None
+                  rejects(
+                      "Dependency Audit pending",
+                      lambda: validate_checks(
+                          [{"check_runs": pending_audit}], [], "9999", lambda _id: {},
+                          MAIN_REQUIRED_CHECKS, sha,
+                      ),
+                  )
+                  pending_review = success_pr_checks(pr_head_sha)[0]["check_runs"]
+                  pending_review[0]["status"] = "queued"
+                  pending_review[0]["conclusion"] = None
+                  rejects(
+                      "Dependency Review pending",
+                      lambda: validate_checks(
+                          [{"check_runs": pending_review}], [], "9999", lambda _id: {},
+                          FIXTURE_PR_REQUIRED_CHECKS, pr_head_sha, only_required_names=True,
+                      ),
+                  )
+
+                  pending = [dict(item) for item in checks]
+                  pending[0]["status"] = "in_progress"
+                  pending[0]["conclusion"] = None
+                  rejects(
+                      "pending check",
+                      lambda: validate_checks(
+                          [{"check_runs": pending}], [], "9999", lambda _id: {},
+                          MAIN_REQUIRED_CHECKS, sha,
+                      ),
+                  )
+
+                  failed = [dict(item) for item in checks]
+                  failed[0]["conclusion"] = "failure"
+                  rejects(
+                      "failed check",
+                      lambda: validate_checks(
+                          [{"check_runs": failed}], [], "9999", lambda _id: {},
+                          MAIN_REQUIRED_CHECKS, sha,
+                      ),
+                  )
+
+                  neutral_required = [dict(item) for item in checks]
+                  neutral_required[0]["conclusion"] = "neutral"
+                  rejects(
+                      "non-success conclusion on required check",
+                      lambda: validate_checks(
+                          [{"check_runs": neutral_required}], [], "9999", lambda _id: {},
+                          MAIN_REQUIRED_CHECKS, sha,
+                      ),
+                  )
+
+                  optional_conclusions = checks + [
+                      {**checks[0], "id": 30001, "name": "Optional neutral validation", "conclusion": "neutral"},
+                      {**checks[0], "id": 30002, "name": "Optional skipped validation", "conclusion": "skipped"},
+                  ]
+                  validate_checks(
+                      [{"check_runs": optional_conclusions}], [], "9999", lambda _id: {},
+                      MAIN_REQUIRED_CHECKS, sha,
+                  )
+                  print("PASS optional validation checks accept success, neutral, or skipped")
+
+                  # The current workflow run's own queued check is excluded by run ID, not by name.
+                  own_queued = {
+                      **checks[0], "id": 9000, "name": "Release self check", "status": "in_progress",
+                      "conclusion": None, "details_url": "https://github.com/example/repo/actions/runs/9999/job/1",
+                      "created_at": "2026-12-11T13:00:00Z", "started_at": "2026-12-11T13:00:00Z",
+                  }
+                  validate_checks(
+                      [{"check_runs": checks + [own_queued]}], [], "9999", lambda _id: {},
+                      MAIN_REQUIRED_CHECKS, sha,
+                  )
+                  print("PASS own current run's queued check is excluded by run ID")
+
+                  validate_checks(
+                      [{"check_runs": checks}], [], "9999", lambda _id: {},
+                      MAIN_REQUIRED_CHECKS, sha,
+                  )
+                  print("PASS zero legacy statuses with successful checks")
+
+                  same_name = checks + [
+                      {**checks[0], "id": 10001, "name": "Extra validation", "conclusion": "failure",
+                       "created_at": "2026-12-11T10:00:00Z", "started_at": "2026-12-11T10:00:00Z"},
+                      {**checks[0], "id": 10002, "name": "Extra validation", "conclusion": "success",
+                       "created_at": "2026-12-11T11:00:00Z", "started_at": "2026-12-11T11:00:00Z"},
+                  ]
+                  validate_checks(
+                      [{"check_runs": same_name}], [], "9999", lambda _id: {},
+                      MAIN_REQUIRED_CHECKS, sha,
+                  )
+                  print("PASS latest check per name/app supersedes older failure")
+
+                  legacy = [
+                      {"context": "legacy", "state": "failure", "created_at": "2026-12-11T10:00:00Z", "id": 1},
+                      {"context": "legacy", "state": "success", "created_at": "2026-12-11T11:00:00Z", "id": 2},
+                  ]
+                  validate_checks(
+                      [{"check_runs": checks}], [legacy], "9999", lambda _id: {},
+                      MAIN_REQUIRED_CHECKS, sha,
+                  )
+                  print("PASS latest legacy status per context supersedes older failure")
+
+                  dependency = {
+                      **checks[0], "id": 20001, "name": "Dependabot", "conclusion": "failure",
+                      "details_url": "https://github.com/example/repo/actions/runs/20001/job/1",
+                  }
+                  with_exact_provenance = checks + [dependency]
+                  validate_checks(
+                      [{"check_runs": with_exact_provenance}], [], "9999",
+                      lambda _id: {"path": "dynamic/dependabot/dependabot-updates", "event": "dynamic"},
+                      MAIN_REQUIRED_CHECKS, sha,
+                  )
+                  print("PASS exact Dependabot path + dynamic event + github-actions app exception")
+                  for provenance in (
+                      {"path": "dynamic/dependabot/dependabot-updates", "event": "pull_request"},
+                      {"path": "other/dependabot/dependabot-updates", "event": "dynamic"},
+                  ):
+                      rejects(
+                          "Dependabot failure with incorrect provenance",
+                          lambda p=provenance: validate_checks(
+                              [{"check_runs": with_exact_provenance}], [], "9999", lambda _id: p,
+                              MAIN_REQUIRED_CHECKS, sha,
+                          ),
+                      )
+                  wrong_app = [dict(item) for item in with_exact_provenance]
+                  wrong_app[-1]["app"] = {"id": 9, "slug": "other-app"}
+                  rejects(
+                      "Dependabot failure from wrong app",
+                      lambda: validate_checks(
+                          [{"check_runs": wrong_app}], [], "9999",
+                          lambda _id: {"path": "dynamic/dependabot/dependabot-updates", "event": "dynamic"},
+                          MAIN_REQUIRED_CHECKS, sha,
+                      ),
+                  )
+
+                  sonar_failure = [dict(item) for item in checks]
+                  sonar = next(item for item in sonar_failure if item["name"] == "SonarCloud Code Analysis")
+                  sonar["conclusion"] = "failure"
+                  rejects(
+                      "SonarCloud failure (same completed/failure schema as current main API response)",
+                      lambda: validate_checks(
+                          [{"check_runs": sonar_failure}], [], "9999", lambda _id: {},
+                          MAIN_REQUIRED_CHECKS, sha,
+                      ),
+                  )
+              print("All deterministic release-gate fixtures passed.")
+
+
+          def main():
+              if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
+                  run_fixtures()
+                  return
+
+              repository = os.environ["REPOSITORY"]
+              tag_name = os.environ["TAG_NAME"]
+              target_sha = os.environ["TARGET_SHA"]
+              run_id = os.environ["CURRENT_RUN_ID"]
+              with open(os.environ["PULLS_FILE"], encoding="utf-8") as stream:
+                  pulls = json.load(stream)
+              with open(os.environ["CHECKS_FILE"], encoding="utf-8") as stream:
+                  checks = json.load(stream)
+              with open(os.environ["STATUSES_FILE"], encoding="utf-8") as stream:
+                  statuses = json.load(stream)
+
+              run_cache = {}
+              job_cache = {}
+
+              def run_lookup(actions_run_id):
+                  actions_run_id = str(actions_run_id)
+                  if actions_run_id in run_cache:
+                      return run_cache[actions_run_id]
+                  result = subprocess.run(
+                      ["gh", "api", f"repos/{repository}/actions/runs/{actions_run_id}"],
+                      text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+                  )
+                  if result.returncode:
+                      raise GateError(
+                          f"Could not verify Actions run {actions_run_id} provenance: {result.stderr.strip()}"
+                      )
+                  try:
+                      run = json.loads(result.stdout)
+                  except json.JSONDecodeError as error:
+                      raise GateError(f"Invalid Actions run response for {actions_run_id}: {error}") from error
+                  run_cache[actions_run_id] = run
+                  return run
+
+              def job_lookup(actions_job_id):
+                  actions_job_id = str(actions_job_id)
+                  if actions_job_id in job_cache:
+                      return job_cache[actions_job_id]
+                  result = subprocess.run(
+                      ["gh", "api", f"repos/{repository}/actions/jobs/{actions_job_id}"],
+                      text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+                  )
+                  if result.returncode:
+                      raise GateError(
+                          f"Could not verify Actions job {actions_job_id} provenance: {result.stderr.strip()}"
+                      )
+                  try:
+                      job = json.loads(result.stdout)
+                  except json.JSONDecodeError as error:
+                      raise GateError(f"Invalid Actions job response for {actions_job_id}: {error}") from error
+                  job_cache[actions_job_id] = job
+                  return job
+
+              def pr_check_lookup(pr_head_sha):
+                  result = subprocess.run(
+                      [
+                          "gh", "api", "--paginate", "--slurp",
+                          f"repos/{repository}/commits/{pr_head_sha}/check-runs?per_page=100",
+                      ],
+                      text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+                  )
+                  if result.returncode:
+                      raise GateError(
+                          f"Could not read Dependency Review checks for matched PR head {pr_head_sha}: "
+                          f"{result.stderr.strip()}"
+                      )
+                  try:
+                      return json.loads(result.stdout)
+                  except json.JSONDecodeError as error:
+                      raise GateError(
+                          f"Invalid check-runs response for PR head {pr_head_sha}: {error}"
+                      ) from error
+
+              version = validate_all(
+                  tag_name, target_sha, pulls, checks, statuses, pr_check_lookup,
+                  run_id, run_lookup, repository, job_lookup=job_lookup,
+              )
+              output = Path(os.environ["GITHUB_OUTPUT"])
+              with output.open("a", encoding="utf-8") as stream:
+                  stream.write(f"version={version}\n")
+                  stream.write(f"tag_name={tag_name}\n")
+                  stream.write(f"target_sha={target_sha}\n")
+              print(f"Release guard passed for {tag_name} at {target_sha}.")
+
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except (GateError, OSError, KeyError, ValueError) as error:
+                  print(f"::error::Release gate failed: {error}", file=sys.stderr)
+                  sys.exit(1)
+          PY
+
+          python3 "$RUNNER_TEMP/release_guard.py" --self-test
+
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          gh api --paginate --slurp "repos/$REPOSITORY/commits/$TARGET_SHA/pulls?per_page=100" > "$RUNNER_TEMP/release-pulls.json"
+          gh api --paginate --slurp "repos/$REPOSITORY/commits/$TARGET_SHA/check-runs?per_page=100" > "$RUNNER_TEMP/release-check-runs.json"
+          gh api --paginate --slurp "repos/$REPOSITORY/commits/$TARGET_SHA/statuses?per_page=100" > "$RUNNER_TEMP/release-statuses.json"
+          export PULLS_FILE="$RUNNER_TEMP/release-pulls.json"
+          export CHECKS_FILE="$RUNNER_TEMP/release-check-runs.json"
+          export STATUSES_FILE="$RUNNER_TEMP/release-statuses.json"
+          python3 "$RUNNER_TEMP/release_guard.py"
+
+      - name: Install production Composer dependencies
+        run: composer install --no-dev --optimize-autoloader --no-interaction --prefer-dist
+
+      - name: Build production ZIP
+        env:
+          RELEASE_VERSION: ${{ steps.guard.outputs.version }}
+        run: bin/build-release.sh --version "$RELEASE_VERSION" --skip-install --output ./wp-dsgvo-form.zip
+
+      - name: Verify ZIP and generate checksum
         run: |
-          test -f wp-dsgvo-form.zip || { echo "::error::ZIP not found"; exit 1; }
-          echo "ZIP size: $(du -h wp-dsgvo-form.zip | cut -f1)"
-          echo "Files: $(unzip -l wp-dsgvo-form.zip | tail -1)"
-
-      - name: Generate SHA256 checksum
-        run: |
+          set -euo pipefail
+          test -s wp-dsgvo-form.zip
+          unzip -tq wp-dsgvo-form.zip
           sha256sum wp-dsgvo-form.zip > wp-dsgvo-form.zip.sha256
-          echo "Checksum: $(cat wp-dsgvo-form.zip.sha256)"
+          cat wp-dsgvo-form.zip.sha256
 
-      - name: Generate release notes
+      - name: Generate draft release notes
+        env:
+          RELEASE_VERSION: ${{ steps.guard.outputs.version }}
+          RELEASE_TAG: ${{ steps.guard.outputs.tag_name }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          PREV_TAG=$(git tag --sort=-version:refname | sed -n '2p')
-
-          # Collect commits since last tag
+          set -euo pipefail
+          PREV_TAG="$(git tag --sort=-version:refname | grep -Fxv "$RELEASE_TAG" | head -n 1 || true)"
           if [ -n "$PREV_TAG" ]; then
-            COMMITS=$(git log ${PREV_TAG}..HEAD --pretty=format:"%s" --no-merges)
-            RANGE="seit ${PREV_TAG}"
+            COMMITS="$(git log "$PREV_TAG..$RELEASE_TAG" --pretty=format:%s --no-merges)"
+            RANGE="seit $PREV_TAG"
           else
-            COMMITS=$(git log --pretty=format:"%s" --no-merges)
-            RANGE="(erster Release)"
+            COMMITS="$(git log "$RELEASE_TAG" --pretty=format:%s --no-merges)"
+            RANGE="erster Release"
           fi
 
-          # Categorize commits by keywords
           FEATURES=""
           IMPROVEMENTS=""
           BUGFIXES=""
           SECURITY=""
           OTHER=""
-
           while IFS= read -r msg; do
             [ -z "$msg" ] && continue
-            lower=$(echo "$msg" | tr '[:upper:]' '[:lower:]')
+            lower="$(printf '%s' "$msg" | tr '[:upper:]' '[:lower:]')"
             case "$lower" in
-              *feat*|*add\ *|*new\ *|*implement*|*introduce*)
-                FEATURES="${FEATURES}- ${msg}"$'\n' ;;
-              *fix*|*bugfix*|*hotfix*|*patch*)
-                BUGFIXES="${BUGFIXES}- ${msg}"$'\n' ;;
-              *security*|*sec-*|*captcha*|*encrypt*|*csp*|*xss*|*csrf*|*dsgvo*|*compliance*|*audit*|*sri*)
-                SECURITY="${SECURITY}- ${msg}"$'\n' ;;
-              *improve*|*update*|*refactor*|*enhance*|*optimize*|*perf*|*clean*|*rename*|*migrat*)
-                IMPROVEMENTS="${IMPROVEMENTS}- ${msg}"$'\n' ;;
-              *)
-                OTHER="${OTHER}- ${msg}"$'\n' ;;
+              *feat*|*add\ *|*new\ *|*implement*|*introduce*) FEATURES="${FEATURES}- ${msg}"$'\n' ;;
+              *fix*|*bugfix*|*hotfix*|*patch*) BUGFIXES="${BUGFIXES}- ${msg}"$'\n' ;;
+              *security*|*sec-*|*captcha*|*encrypt*|*csp*|*xss*|*csrf*|*dsgvo*|*compliance*|*audit*|*sri*) SECURITY="${SECURITY}- ${msg}"$'\n' ;;
+              *improve*|*update*|*refactor*|*enhance*|*optimize*|*perf*|*clean*|*rename*|*migrat*) IMPROVEMENTS="${IMPROVEMENTS}- ${msg}"$'\n' ;;
+              *) OTHER="${OTHER}- ${msg}"$'\n' ;;
             esac
           done <<< "$COMMITS"
 
-          # Build release notes
           {
-            echo "## wp-dsgvo-form v${VERSION}"
+            echo "## wp-dsgvo-form v${RELEASE_VERSION}"
             echo ""
-
-            if [ -n "$FEATURES" ]; then
-              echo "### Neue Features"
-              echo "$FEATURES"
-            fi
-
-            if [ -n "$IMPROVEMENTS" ]; then
-              echo "### Verbesserungen"
-              echo "$IMPROVEMENTS"
-            fi
-
-            if [ -n "$BUGFIXES" ]; then
-              echo "### Bugfixes"
-              echo "$BUGFIXES"
-            fi
-
-            if [ -n "$SECURITY" ]; then
-              echo "### Sicherheit & Compliance"
-              echo "$SECURITY"
-            fi
-
-            if [ -n "$OTHER" ]; then
-              echo "### Weitere Änderungen"
-              echo "$OTHER"
-            fi
-
+            echo "Änderungen ${RANGE}:"
+            echo ""
+            if [ -n "$FEATURES" ]; then echo "### Neue Features"; echo "$FEATURES"; fi
+            if [ -n "$IMPROVEMENTS" ]; then echo "### Verbesserungen"; echo "$IMPROVEMENTS"; fi
+            if [ -n "$BUGFIXES" ]; then echo "### Bugfixes"; echo "$BUGFIXES"; fi
+            if [ -n "$SECURITY" ]; then echo "### Sicherheit & Compliance"; echo "$SECURITY"; fi
+            if [ -n "$OTHER" ]; then echo "### Weitere Änderungen"; echo "$OTHER"; fi
             echo "---"
             echo ""
-            echo "**Expert-Review:** Alle Findings von Security-Expert, DPO und Legal-Expert wurden vor Release geprüft und umgesetzt."
+            echo "**Status:** Entwurf – abschließende Release- und Expert-Freigabe steht noch aus."
             echo ""
             echo "**SHA256:** \`$(awk '{print $1}' wp-dsgvo-form.zip.sha256)\`"
           } > RELEASE_NOTES.md
-
-          echo "--- Release Notes Preview ---"
           cat RELEASE_NOTES.md
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Upload release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          files: |
+          name: release-assets
+          path: |
             wp-dsgvo-form.zip
             wp-dsgvo-form.zip.sha256
-          body_path: RELEASE_NOTES.md
-          draft: false
-          prerelease: ${{ contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}
+            RELEASE_NOTES.md
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    name: Create guarded draft release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-assets
+          path: release-assets
+
+      - name: Verify downloaded assets without executing them
+        env:
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          test -s wp-dsgvo-form.zip
+          test -s wp-dsgvo-form.zip.sha256
+          test -s RELEASE_NOTES.md
+          python3 - "$RELEASE_VERSION" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          version = sys.argv[1]
+          if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version):
+              raise SystemExit("Invalid version output from build job")
+          checksum_lines = Path("wp-dsgvo-form.zip.sha256").read_text(encoding="ascii").splitlines()
+          if len(checksum_lines) != 1 or not re.fullmatch(r"[0-9a-f]{64}  wp-dsgvo-form\.zip", checksum_lines[0]):
+              raise SystemExit("Checksum file has an unexpected format")
+          notes = Path("RELEASE_NOTES.md").read_text(encoding="utf-8")
+          if f"## wp-dsgvo-form v{version}" not in notes:
+              raise SystemExit("Release notes version does not match build output")
+          if "abschließende Release- und Expert-Freigabe steht noch aus" not in notes:
+              raise SystemExit("Release notes must identify this release as an unapproved draft")
+          sha_fields = [line for line in notes.splitlines() if line.startswith("**SHA256:**")]
+          if len(sha_fields) != 1:
+              raise SystemExit("Release notes must contain exactly one SHA256 field")
+          note_sha_match = re.fullmatch(r"\*\*SHA256:\*\* `([0-9a-f]{64})`", sha_fields[0])
+          checksum_digest = checksum_lines[0][:64]
+          if not note_sha_match or note_sha_match.group(1) != checksum_digest:
+              raise SystemExit("Release notes SHA256 field does not match the verified ZIP checksum")
+          PY
+          sha256sum --check wp-dsgvo-form.zip.sha256
+
+      - name: Refuse to overwrite any existing GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          set +e
+          RESPONSE="$(gh api --include "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" 2>&1)"
+          API_STATUS=$?
+          set -e
+          if [ "$API_STATUS" -eq 0 ]; then
+            echo "::error::A GitHub release already exists for $RELEASE_TAG; refusing to overwrite it."
+            exit 1
+          fi
+          FIRST_LINE="${RESPONSE%%$'\n'*}"
+          if [[ "$FIRST_LINE" =~ ^HTTP/[0-9.]+[[:space:]]+404([[:space:]]|$) ]]; then
+            echo "No existing release found for $RELEASE_TAG."
+          else
+            echo "::error::Could not establish whether a release exists (HTTP/API error is not treated as absence)."
+            printf '%s\n' "$RESPONSE"
+            exit 1
+          fi
+
+      - name: Create GitHub draft release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ needs.build.outputs.tag_name }}
+          files: |
+            release-assets/wp-dsgvo-form.zip
+            release-assets/wp-dsgvo-form.zip.sha256
+          body_path: release-assets/RELEASE_NOTES.md
+          draft: true
+          fail_on_unmatched_files: true

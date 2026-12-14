@@ -6,6 +6,7 @@ namespace WpDsgvoForm\Models;
 defined( 'ABSPATH' ) || exit;
 
 use WpDsgvoForm\Encryption\EncryptionService;
+use WpDsgvoForm\Submission\DeletionCoordinator;
 
 /**
  * Submission model — CRUD for the dsgvo_submissions table.
@@ -22,22 +23,26 @@ class Submission {
 	private const MAX_PER_PAGE = 20;
 	private const FILES_TABLE  = 'dsgvo_submission_files';
 
-	public int $id                    = 0;
-	public int $form_id               = 0;
-	public string $encrypted_data     = '';
-	public string $iv                 = '';
-	public string $auth_tag           = '';
-	public string $submitted_at       = '';
-	public bool $is_read              = false;
-	public ?string $expires_at        = null;
-	public ?int $consent_text_version = null;
-	public ?string $consent_timestamp = null;
-	public ?string $email_lookup_hash = null;
-	public ?string $consent_locale    = null;
-	public ?int $consent_version_id   = null;
-	public bool $is_restricted        = false;
-	public ?int $processed_by         = null;
-	public ?string $processed_at      = null;
+	public int $id                     = 0;
+	public int $form_id                = 0;
+	public string $encrypted_data      = '';
+	public string $iv                  = '';
+	public string $auth_tag            = '';
+	public string $submitted_at        = '';
+	public bool $is_read               = false;
+	public ?string $expires_at         = null;
+	public ?int $consent_text_version  = null;
+	public ?string $consent_timestamp  = null;
+	public ?string $email_lookup_hash  = null;
+	public ?string $consent_locale     = null;
+	public ?int $consent_version_id    = null;
+	public bool $is_restricted         = false;
+	public bool $deletion_pending      = false;
+	public bool $form_deletion_pending = false;
+	public int $crypto_version         = 0;
+	public ?string $crypto_mac         = null;
+	public ?int $processed_by          = null;
+	public ?string $processed_at       = null;
 
 	/**
 	 * Returns the full table name with WordPress prefix.
@@ -89,6 +94,7 @@ class Submission {
 	 * @param int       $per_page       Items per page (max 20).
 	 * @param bool|null $is_read        Filter: true=read, false=unread, null=all.
 	 * @param bool      $include_restricted Include restricted submissions (Art. 18 DSGVO).
+	 * @param bool      $include_pending Admin-only query for unrestricted pending metadata only; never loads payload.
 	 * @return self[]
 	 *
 	 * @privacy-relevant SEC-DSGVO-13 — Restricted submissions hidden by default
@@ -98,38 +104,29 @@ class Submission {
 		int $page = 1,
 		int $per_page = 20,
 		?bool $is_read = null,
-		bool $include_restricted = false
+		bool $include_restricted = false,
+		bool $include_pending = false
 	): array {
 		global $wpdb;
-		$table = self::get_table_name();
+		$table       = self::get_table_name();
+		$forms_table = Form::get_table_name();
 
 		$per_page = min( max( $per_page, 1 ), self::MAX_PER_PAGE );
 		$page     = max( $page, 1 );
 		$offset   = ( $page - 1 ) * $per_page;
 
 		// List view: exclude encrypted_data, iv, auth_tag (Performance-Req §3).
-		$columns = 'id, form_id, submitted_at, is_read, expires_at, '
-			. 'consent_text_version, consent_timestamp, email_lookup_hash, consent_locale, consent_version_id, is_restricted, processed_by, processed_at';
+		$columns = $include_pending
+			? 's.id, s.form_id, s.is_restricted, s.deletion_pending, f.deletion_pending AS form_deletion_pending'
+			: 's.id, s.form_id, s.submitted_at, s.is_read, s.expires_at, '
+				. 's.consent_text_version, s.consent_timestamp, s.email_lookup_hash, s.consent_locale, s.consent_version_id, s.is_restricted, s.deletion_pending, f.deletion_pending AS form_deletion_pending, s.crypto_version, s.crypto_mac, s.processed_by, s.processed_at';
 
-		$where  = array( 'form_id = %d' );
-		$values = array( $form_id );
-
-		if ( ! $include_restricted ) {
-			$where[]  = 'is_restricted = %d';
-			$values[] = 0;
-		}
-
-		if ( null !== $is_read ) {
-			$where[]  = 'is_read = %d';
-			$values[] = (int) $is_read;
-		}
-
-		$where_clause = implode( ' AND ', $where );
+		[ $where_clause, $values ] = self::build_submission_where( $form_id, $is_read, $include_restricted, $include_pending );
 		$values[]     = $per_page;
 		$values[]     = $offset;
 
 		// SEC-SQL-01: Query assembled from hardcoded fragments only; all user-facing values use %d placeholders.
-		$sql = "SELECT {$columns} FROM `{$table}` WHERE {$where_clause} ORDER BY submitted_at DESC LIMIT %d OFFSET %d";
+		$sql = "SELECT {$columns} FROM `{$table}` s INNER JOIN `{$forms_table}` f ON f.id = s.form_id WHERE {$where_clause} ORDER BY s.submitted_at DESC LIMIT %d OFFSET %d";
 
 		$rows = $wpdb->get_results(
 			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- $sql built from hardcoded column list, table name, and %d-only WHERE; safe by construction.
@@ -142,32 +139,27 @@ class Submission {
 
 	/**
 	 * Counts submissions for a form (for pagination).
+	 *
+	 * @param int       $form_id           Form ID.
+	 * @param bool|null $is_read           Filter: true=read, false=unread, null=all.
+	 * @param bool      $include_restricted Include restricted submissions (Art. 18 DSGVO).
+	 * @param bool      $include_pending   Count only unrestricted pending rows for the technical admin retry view.
+	 * @return int Number of visible submissions.
 	 */
 	public static function count_by_form_id(
 		int $form_id,
 		?bool $is_read = null,
-		bool $include_restricted = false
+		bool $include_restricted = false,
+		bool $include_pending = false
 	): int {
 		global $wpdb;
-		$table = self::get_table_name();
+		$table       = self::get_table_name();
+		$forms_table = Form::get_table_name();
 
-		$where  = array( 'form_id = %d' );
-		$values = array( $form_id );
-
-		if ( ! $include_restricted ) {
-			$where[]  = 'is_restricted = %d';
-			$values[] = 0;
-		}
-
-		if ( null !== $is_read ) {
-			$where[]  = 'is_read = %d';
-			$values[] = (int) $is_read;
-		}
-
-		$where_clause = implode( ' AND ', $where );
+		[ $where_clause, $values ] = self::build_submission_where( $form_id, $is_read, $include_restricted, $include_pending );
 
 		// SEC-SQL-01: Query assembled from hardcoded fragments only; all user-facing values use %d placeholders.
-		$sql = "SELECT COUNT(*) FROM `{$table}` WHERE {$where_clause}";
+		$sql = "SELECT COUNT(*) FROM `{$table}` s INNER JOIN `{$forms_table}` f ON f.id = s.form_id WHERE {$where_clause}";
 
 		return (int) $wpdb->get_var(
 			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- $sql built from hardcoded table name and %d-only WHERE; safe by construction.
@@ -186,6 +178,7 @@ class Submission {
 	 * @param int       $per_page           Items per page (max MAX_PER_PAGE).
 	 * @param bool|null $is_read            Filter: true=read, false=unread, null=all.
 	 * @param bool      $include_restricted Include restricted submissions (Art. 18 DSGVO).
+	 * @param bool      $include_pending    Admin-only query for unrestricted pending metadata only; never loads payload.
 	 * @return self[]
 	 */
 	public static function find_by_form_ids(
@@ -193,43 +186,32 @@ class Submission {
 		int $page = 1,
 		int $per_page = 20,
 		?bool $is_read = null,
-		bool $include_restricted = false
+		bool $include_restricted = false,
+		bool $include_pending = false
 	): array {
 		if ( empty( $form_ids ) ) {
 			return array();
 		}
 
 		global $wpdb;
-		$table = self::get_table_name();
+		$table       = self::get_table_name();
+		$forms_table = Form::get_table_name();
 
 		$per_page = min( max( $per_page, 1 ), self::MAX_PER_PAGE );
 		$page     = max( $page, 1 );
 		$offset   = ( $page - 1 ) * $per_page;
 
-		$columns = 'id, form_id, submitted_at, is_read, expires_at, '
-			. 'consent_text_version, consent_timestamp, email_lookup_hash, consent_locale, consent_version_id, is_restricted, processed_by, processed_at';
+		$columns = $include_pending
+			? 's.id, s.form_id, s.is_restricted, s.deletion_pending, f.deletion_pending AS form_deletion_pending'
+			: 's.id, s.form_id, s.submitted_at, s.is_read, s.expires_at, '
+				. 's.consent_text_version, s.consent_timestamp, s.email_lookup_hash, s.consent_locale, s.consent_version_id, s.is_restricted, s.deletion_pending, f.deletion_pending AS form_deletion_pending, s.crypto_version, s.crypto_mac, s.processed_by, s.processed_at';
 
-		// SEC-SQL-01: Use %d placeholders for each form ID.
-		$id_placeholders = implode( ',', array_fill( 0, count( $form_ids ), '%d' ) );
-		$where           = array( "form_id IN ({$id_placeholders})" );
-		$values          = array_map( 'intval', $form_ids );
-
-		if ( ! $include_restricted ) {
-			$where[]  = 'is_restricted = %d';
-			$values[] = 0;
-		}
-
-		if ( null !== $is_read ) {
-			$where[]  = 'is_read = %d';
-			$values[] = (int) $is_read;
-		}
-
-		$where_clause = implode( ' AND ', $where );
+		[ $where_clause, $values ] = self::build_submission_where( $form_ids, $is_read, $include_restricted, $include_pending );
 		$values[]     = $per_page;
 		$values[]     = $offset;
 
 		// SEC-SQL-01: Query assembled from hardcoded fragments only; IN() uses %d placeholders per form ID.
-		$sql = "SELECT {$columns} FROM `{$table}` WHERE {$where_clause} ORDER BY submitted_at DESC LIMIT %d OFFSET %d";
+		$sql = "SELECT {$columns} FROM `{$table}` s INNER JOIN `{$forms_table}` f ON f.id = s.form_id WHERE {$where_clause} ORDER BY s.submitted_at DESC LIMIT %d OFFSET %d";
 
 		$rows = $wpdb->get_results(
 			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- $sql built from hardcoded column list, table name, and %d-only WHERE with IN(); safe by construction.
@@ -246,43 +228,83 @@ class Submission {
 	 * @param int[]     $form_ids           Array of form IDs to query.
 	 * @param bool|null $is_read            Filter: true=read, false=unread, null=all.
 	 * @param bool      $include_restricted Include restricted submissions (Art. 18 DSGVO).
+	 * @param bool      $include_pending    Count only unrestricted pending rows for the technical admin retry view.
 	 * @return int
 	 */
 	public static function count_by_form_ids(
 		array $form_ids,
 		?bool $is_read = null,
-		bool $include_restricted = false
+		bool $include_restricted = false,
+		bool $include_pending = false
 	): int {
 		if ( empty( $form_ids ) ) {
 			return 0;
 		}
 
 		global $wpdb;
-		$table = self::get_table_name();
+		$table       = self::get_table_name();
+		$forms_table = Form::get_table_name();
 
-		$id_placeholders = implode( ',', array_fill( 0, count( $form_ids ), '%d' ) );
-		$where           = array( "form_id IN ({$id_placeholders})" );
-		$values          = array_map( 'intval', $form_ids );
-
-		if ( ! $include_restricted ) {
-			$where[]  = 'is_restricted = %d';
-			$values[] = 0;
-		}
-
-		if ( null !== $is_read ) {
-			$where[]  = 'is_read = %d';
-			$values[] = (int) $is_read;
-		}
-
-		$where_clause = implode( ' AND ', $where );
+		[ $where_clause, $values ] = self::build_submission_where( $form_ids, $is_read, $include_restricted, $include_pending );
 
 		// SEC-SQL-01: Query assembled from hardcoded fragments only; IN() uses %d placeholders per form ID.
-		$sql = "SELECT COUNT(*) FROM `{$table}` WHERE {$where_clause}";
+		$sql = "SELECT COUNT(*) FROM `{$table}` s INNER JOIN `{$forms_table}` f ON f.id = s.form_id WHERE {$where_clause}";
 
 		return (int) $wpdb->get_var(
 			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- $sql built from hardcoded table name and %d-only WHERE with IN(); safe by construction.
 			$wpdb->prepare( $sql, ...$values )
 		);
+	}
+
+	/**
+	 * Builds the shared form and visibility filters for submission lists and counts.
+	 *
+	 * @param int|int[] $form_ids          A form ID or an array of form IDs.
+	 * @param bool|null $is_read            Filter: true=read, false=unread, null=all.
+	 * @param bool      $include_restricted Include restricted submissions.
+	 * @param bool      $include_pending    Include only unrestricted pending submissions.
+	 * @return array{0: string, 1: array<int, int>} WHERE clause and values in placeholder order.
+	 */
+	private static function build_submission_where(
+		int|array $form_ids,
+		?bool $is_read,
+		bool $include_restricted,
+		bool $include_pending
+	): array {
+		if ( is_array( $form_ids ) ) {
+			// SEC-SQL-01: Use %d placeholders for each form ID.
+			$id_placeholders = implode( ',', array_fill( 0, count( $form_ids ), '%d' ) );
+			$where           = array( "s.form_id IN ({$id_placeholders})" );
+			$values          = array_map( 'intval', $form_ids );
+		} else {
+			$where  = array( 's.form_id = %d' );
+			$values = array( $form_ids );
+		}
+
+		if ( $include_pending ) {
+			$where[]  = '(s.deletion_pending = %d OR f.deletion_pending = %d)';
+			$where[]  = 's.is_restricted = %d';
+			$values[] = 1;
+			$values[] = 1;
+			$values[] = 0;
+		} else {
+			$where[]  = 's.deletion_pending = %d';
+			$where[]  = 'f.deletion_pending = %d';
+			$values[] = 0;
+			$values[] = 0;
+		}
+
+		if ( ! $include_restricted && ! $include_pending ) {
+			$where[]  = 's.is_restricted = %d';
+			$values[] = 0;
+		}
+
+		if ( null !== $is_read && ! $include_pending ) {
+			$where[]  = 's.is_read = %d';
+			$values[] = (int) $is_read;
+		}
+
+		return array( implode( ' AND ', $where ), $values );
 	}
 
 	/**
@@ -369,7 +391,7 @@ class Submission {
 
 		$rows = $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT original_name, mime_type, file_size FROM `{$table}` WHERE submission_id = %d ORDER BY id ASC",
+				"SELECT original_name, mime_type, file_size, crypto_version, crypto_mac, crypto_cipher_hash FROM `{$table}` WHERE submission_id = %d ORDER BY id ASC",
 				$submission_id
 			)
 		);
@@ -414,17 +436,13 @@ class Submission {
 	/**
 	 * Deletes a submission and its associated file records.
 	 *
-	 * Physical file cleanup is the responsibility of the caller (FileHandler).
-	 * DB file records are deleted via FK CASCADE.
+	 * Deletion is delegated to the shared DeletionCoordinator so direct model
+	 * callers receive the same audit, hold, and physical-file safeguards.
 	 *
 	 * @privacy-relevant Art. 17 DSGVO — Echte Loeschung, kein Soft-Delete (DEL-01)
 	 */
 	public static function delete( int $id ): bool {
-		global $wpdb;
-		$table  = self::get_table_name();
-		$result = $wpdb->delete( $table, array( 'id' => $id ), array( '%d' ) );
-
-		return false !== $result;
+		return DeletionCoordinator::create_default()->delete_submission( $id );
 	}
 
 	/**
@@ -432,14 +450,17 @@ class Submission {
 	 */
 	public static function mark_as_read( int $id ): bool {
 		global $wpdb;
-		$table = self::get_table_name();
+		$table       = self::get_table_name();
+		$forms_table = Form::get_table_name();
 
-		$result = $wpdb->update(
-			$table,
-			array( 'is_read' => 1 ),
-			array( 'id' => $id ),
-			array( '%d' ),
-			array( '%d' )
+		$result = $wpdb->query(
+			$wpdb->prepare(
+				"UPDATE `{$table}` s INNER JOIN `{$forms_table}` f ON f.id = s.form_id SET s.is_read = %d WHERE s.id = %d AND s.deletion_pending = %d AND f.deletion_pending = %d",
+				1,
+				$id,
+				0,
+				0
+			)
 		);
 
 		return false !== $result;
@@ -466,60 +487,23 @@ class Submission {
 	}
 
 	/**
-	 * Deletes expired, non-restricted submissions and returns associated file paths.
+	 * Deletes expired, non-restricted submissions through the shared coordinator.
 	 *
 	 * Called by the dsgvo_form_cleanup cron job (Architecture §7.4).
 	 * Restricted submissions (Art. 18 DSGVO) are excluded (SEC-DSGVO-13).
 	 * Batch size prevents long table locks (Performance-Req §13.2).
 	 *
 	 * @param int $batch_size Max submissions to delete per call (default 200).
-	 * @return array{count: int, file_paths: string[]} Deleted count and file paths to clean up.
+	 * @return array{count: int, file_paths: string[]} Legacy result shape; files are already removed.
 	 *
 	 * @privacy-relevant Art. 17, SEC-DSGVO-08 — Automatische Loeschung nach Aufbewahrungsfrist
 	 */
 	public static function delete_expired( int $batch_size = 200 ): array {
-		global $wpdb;
-		$table       = self::get_table_name();
-		$files_table = self::get_files_table_name();
-
-		// Find expired, non-restricted submission IDs (batched to prevent long locks).
-		$expired_ids = $wpdb->get_col(
-			$wpdb->prepare(
-				"SELECT id FROM `{$table}` WHERE expires_at IS NOT NULL AND expires_at < %s AND is_restricted = %d ORDER BY expires_at ASC LIMIT %d",
-				current_time( 'mysql', true ),
-				0,
-				$batch_size
-			)
-		);
-
-		if ( empty( $expired_ids ) ) {
-			return array(
-				'count'      => 0,
-				'file_paths' => array(),
-			);
-		}
-
-		// Collect file paths before deletion (for physical cleanup by caller).
-		$id_placeholders = implode( ',', array_fill( 0, count( $expired_ids ), '%d' ) );
-
-		// SEC-SQL-01: Queries assembled from hardcoded fragments; IN() uses %d placeholders per expired ID.
-		$file_sql   = "SELECT file_path FROM `{$files_table}` WHERE submission_id IN ({$id_placeholders})";
-		$delete_sql = "DELETE FROM `{$table}` WHERE id IN ({$id_placeholders})";
-
-		$file_paths = $wpdb->get_col(
-			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- $file_sql built from hardcoded table name and %d-only IN(); safe by construction.
-			$wpdb->prepare( $file_sql, ...array_map( 'intval', $expired_ids ) )
-		);
-
-		// Delete submissions (FK CASCADE deletes file records).
-		$deleted = $wpdb->query(
-			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- $delete_sql built from hardcoded table name and %d-only IN(); safe by construction.
-			$wpdb->prepare( $delete_sql, ...array_map( 'intval', $expired_ids ) )
-		);
+		$deleted = DeletionCoordinator::create_default()->delete_expired( $batch_size );
 
 		return array(
-			'count'      => (int) $deleted,
-			'file_paths' => $file_paths ? $file_paths : array(),
+			'count'      => $deleted,
+			'file_paths' => array(),
 		);
 	}
 
@@ -534,12 +518,25 @@ class Submission {
 	 * @security-critical On-the-fly decryption (SEC-ENC-09)
 	 */
 	public function decrypt_data( EncryptionService $encryption, Form $form ): array {
-		return $encryption->decrypt_submission(
+		// V0 rows use the versioned API too: it verifies row MACs before legacy empty-AAD decryption.
+		// Missing headers fail closed; never fall back to an unbound decrypt method.
+		if ( null === $form->crypto_mac || null === $this->crypto_mac ) {
+			throw new \RuntimeException( 'Authenticated crypto metadata is required before decryption.' );
+		}
+
+		return $encryption->decrypt_submission_versioned(
 			$this->encrypted_data,
 			$this->iv,
 			$this->auth_tag,
 			$form->encrypted_dek,
-			$form->dek_iv
+			$form->dek_iv,
+			$form->id,
+			$this->id,
+			$form->crypto_version,
+			$this->crypto_version,
+			$form->crypto_mac,
+			$this->crypto_mac,
+			$this->email_lookup_hash
 		);
 	}
 
@@ -575,23 +572,27 @@ class Submission {
 	 * @param array<string, mixed> $row Database row.
 	 */
 	private static function from_row( array $row ): self {
-		$sub                       = new self();
-		$sub->id                   = (int) ( $row['id'] ?? 0 );
-		$sub->form_id              = (int) ( $row['form_id'] ?? 0 );
-		$sub->encrypted_data       = (string) ( $row['encrypted_data'] ?? '' );
-		$sub->iv                   = (string) ( $row['iv'] ?? '' );
-		$sub->auth_tag             = (string) ( $row['auth_tag'] ?? '' );
-		$sub->submitted_at         = (string) ( $row['submitted_at'] ?? '' );
-		$sub->is_read              = (bool) ( $row['is_read'] ?? false );
-		$sub->expires_at           = $row['expires_at'] ?? null;
-		$sub->consent_text_version = isset( $row['consent_text_version'] ) ? (int) $row['consent_text_version'] : null;
-		$sub->consent_timestamp    = $row['consent_timestamp'] ?? null;
-		$sub->email_lookup_hash    = $row['email_lookup_hash'] ?? null;
-		$sub->consent_locale       = $row['consent_locale'] ?? null;
-		$sub->consent_version_id   = isset( $row['consent_version_id'] ) ? (int) $row['consent_version_id'] : null;
-		$sub->is_restricted        = (bool) ( $row['is_restricted'] ?? false );
-		$sub->processed_by         = isset( $row['processed_by'] ) ? (int) $row['processed_by'] : null;
-		$sub->processed_at         = $row['processed_at'] ?? null;
+		$sub                        = new self();
+		$sub->id                    = (int) ( $row['id'] ?? 0 );
+		$sub->form_id               = (int) ( $row['form_id'] ?? 0 );
+		$sub->encrypted_data        = (string) ( $row['encrypted_data'] ?? '' );
+		$sub->iv                    = (string) ( $row['iv'] ?? '' );
+		$sub->auth_tag              = (string) ( $row['auth_tag'] ?? '' );
+		$sub->submitted_at          = (string) ( $row['submitted_at'] ?? '' );
+		$sub->is_read               = (bool) ( $row['is_read'] ?? false );
+		$sub->expires_at            = $row['expires_at'] ?? null;
+		$sub->consent_text_version  = isset( $row['consent_text_version'] ) ? (int) $row['consent_text_version'] : null;
+		$sub->consent_timestamp     = $row['consent_timestamp'] ?? null;
+		$sub->email_lookup_hash     = $row['email_lookup_hash'] ?? null;
+		$sub->consent_locale        = $row['consent_locale'] ?? null;
+		$sub->consent_version_id    = isset( $row['consent_version_id'] ) ? (int) $row['consent_version_id'] : null;
+		$sub->is_restricted         = (bool) ( $row['is_restricted'] ?? false );
+		$sub->deletion_pending      = (bool) ( $row['deletion_pending'] ?? false );
+		$sub->form_deletion_pending = (bool) ( $row['form_deletion_pending'] ?? false );
+		$sub->crypto_version        = (int) ( $row['crypto_version'] ?? 0 );
+		$sub->crypto_mac            = isset( $row['crypto_mac'] ) ? (string) $row['crypto_mac'] : null;
+		$sub->processed_by          = isset( $row['processed_by'] ) ? (int) $row['processed_by'] : null;
+		$sub->processed_at          = $row['processed_at'] ?? null;
 
 		return $sub;
 	}
@@ -609,7 +610,12 @@ class Submission {
 			'auth_tag'       => $this->auth_tag,
 			'is_read'        => (int) $this->is_read,
 			'is_restricted'  => (int) $this->is_restricted,
+			'crypto_version' => $this->crypto_version,
 		);
+
+		if ( null !== $this->crypto_mac ) {
+			$data['crypto_mac'] = $this->crypto_mac;
+		}
 
 		if ( null !== $this->expires_at ) {
 			$data['expires_at'] = $this->expires_at;

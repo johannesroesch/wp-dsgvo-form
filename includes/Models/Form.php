@@ -5,7 +5,9 @@ namespace WpDsgvoForm\Models;
 
 defined( 'ABSPATH' ) || exit;
 
+use WpDsgvoForm\Encryption\CryptoContext;
 use WpDsgvoForm\Encryption\KeyManager;
+use WpDsgvoForm\Submission\DeletionCoordinator;
 
 /**
  * Form model — CRUD for the dsgvo_forms table.
@@ -38,6 +40,9 @@ class Form {
 	public string $purpose          = '';
 	public string $consent_text     = '';
 	public int $consent_version     = 1;
+	public bool $deletion_pending   = false;
+	public int $crypto_version      = 0;
+	public ?string $crypto_mac      = null;
 	public string $created_at       = '';
 	public string $updated_at       = '';
 
@@ -194,8 +199,8 @@ class Form {
 	/**
 	 * Deletes a form by ID and invalidates cache.
 	 *
-	 * Associated fields, submissions, recipients are deleted via FK CASCADE.
-	 * DEK deletion makes all encrypted submissions of this form unrecoverable (Crypto-Erasure).
+	 * Associated data and encrypted files are removed through the shared
+	 * DeletionCoordinator; no foreign-key cascade is assumed.
 	 *
 	 * ConsentVersions (dsgvo_consent_versions) are intentionally NOT deleted.
 	 * DPO decision: consent version records must be retained as proof of the
@@ -205,13 +210,7 @@ class Form {
 	 * @privacy-relevant Art. 17 DSGVO — Loeschung inkl. Crypto-Erasure (DPO-FINDING-05)
 	 */
 	public static function delete( int $id ): bool {
-		global $wpdb;
-		$table  = self::get_table_name();
-		$result = $wpdb->delete( $table, array( 'id' => $id ), array( '%d' ) );
-
-		self::invalidate_cache( $id );
-
-		return false !== $result;
+		return DeletionCoordinator::create_default()->delete_form( $id );
 	}
 
 	/**
@@ -275,26 +274,71 @@ class Form {
 		}
 
 		global $wpdb;
-		$table = self::get_table_name();
+		$table  = self::get_table_name();
+		$status = $wpdb->get_row( $wpdb->prepare( 'SHOW TABLE STATUS LIKE %s', $wpdb->esc_like( $table ) ), ARRAY_A );
+		if ( ! is_array( $status ) || 'INNODB' !== strtoupper( (string) ( $status['Engine'] ?? '' ) ) ) {
+			throw new \RuntimeException( 'Form storage must support transactions for versioned encryption.' );
+		}
 
-		$dek       = $key_manager->generate_dek();
+		$dek = $key_manager->generate_dek();
+		// A temporary legacy wrapper is replaced with the form-ID-bound wrapper
+		// before commit; the row is never visible with an incomplete key context.
 		$encrypted = $key_manager->encrypt_dek( $dek );
 
 		$this->encrypted_dek   = $encrypted['encrypted_dek'];
 		$this->dek_iv          = $encrypted['dek_iv'];
 		$this->consent_version = 1;
+		$this->crypto_version  = CryptoContext::AAD_VERSION;
 
-		$data                  = $this->to_db_array();
-		$data['encrypted_dek'] = $this->encrypted_dek;
-		$data['dek_iv']        = $this->dek_iv;
+		$data                   = $this->to_db_array();
+		$data['crypto_version'] = $this->crypto_version;
+		$data['crypto_mac']     = $this->crypto_mac;
+		$data['encrypted_dek']  = $this->encrypted_dek;
+		$data['dek_iv']         = $this->dek_iv;
 
-		$wpdb->insert( $table, $data, self::get_formats( $data ) );
+		if ( false === $wpdb->query( 'START TRANSACTION' ) ) {
+			throw new \RuntimeException( 'Could not start transaction for form creation.' );
+		}
 
-		if ( 0 === $wpdb->insert_id ) {
+		try {
+			$inserted = $wpdb->insert( $table, $data, self::get_formats( $data ) );
+		} catch ( \Throwable $exception ) {
+			$wpdb->query( 'ROLLBACK' );
+			throw new \RuntimeException( 'Failed to insert form.', 0, $exception );
+		}
+
+		if ( false === $inserted || 0 === $wpdb->insert_id ) {
+			$wpdb->query( 'ROLLBACK' );
 			throw new \RuntimeException( 'Failed to insert form: ' . esc_html( $wpdb->last_error ) );
 		}
 
 		$this->id = (int) $wpdb->insert_id;
+		try {
+			$encrypted = $key_manager->encrypt_form_dek( $this->id, $dek, $this->crypto_version );
+			$updated   = $wpdb->update(
+				$table,
+				array(
+					'encrypted_dek' => $encrypted['encrypted_dek'],
+					'dek_iv'        => $encrypted['dek_iv'],
+					'crypto_mac'    => $encrypted['crypto_mac'],
+				),
+				array( 'id' => $this->id ),
+				array( '%s', '%s', '%s' ),
+				array( '%d' )
+			);
+		} catch ( \Throwable $exception ) {
+			$wpdb->query( 'ROLLBACK' );
+			throw new \RuntimeException( 'Failed to encrypt form key.', 0, $exception );
+		}
+
+		if ( 1 !== $updated || false === $wpdb->query( 'COMMIT' ) ) {
+			$wpdb->query( 'ROLLBACK' );
+			throw new \RuntimeException( 'Failed to commit form encryption metadata.' );
+		}
+
+		$this->encrypted_dek = $encrypted['encrypted_dek'];
+		$this->dek_iv        = $encrypted['dek_iv'];
+		$this->crypto_mac    = $encrypted['crypto_mac'];
 		return $this->id;
 	}
 
@@ -313,25 +357,34 @@ class Form {
 		// Direct DB read (not cache) for reliable consent comparison (QUALITY-FINDING-01).
 		$existing_row = $wpdb->get_row(
 			$wpdb->prepare(
-				"SELECT consent_text, consent_version FROM `{$table}` WHERE id = %d",
+				"SELECT consent_text, consent_version, deletion_pending FROM `{$table}` WHERE id = %d",
 				$this->id
 			),
 			ARRAY_A
 		);
+		if ( ! is_array( $existing_row ) || '' !== $wpdb->last_error ) {
+			throw new \RuntimeException( 'Could not read the form before update.' );
+		}
+		if ( 1 === (int) $existing_row['deletion_pending'] ) {
+			throw new \RuntimeException( 'A form pending deletion cannot be updated.' );
+		}
 
-		if ( null !== $existing_row && $existing_row['consent_text'] !== $this->consent_text ) {
+		if ( $existing_row['consent_text'] !== $this->consent_text ) {
 			$this->consent_version = (int) $existing_row['consent_version'] + 1;
 		}
 
 		$data = $this->to_db_array();
 
-		$wpdb->update(
+		$updated = $wpdb->update(
 			$table,
 			$data,
 			array( 'id' => $this->id ),
 			self::get_formats( $data ),
 			array( '%d' )
 		);
+		if ( false === $updated ) {
+			throw new \RuntimeException( 'Could not update form.' );
+		}
 
 		self::invalidate_cache( $this->id );
 
@@ -344,26 +397,29 @@ class Form {
 	 * @param array<string, mixed> $row Database row.
 	 */
 	private static function from_row( array $row ): self {
-		$form                  = new self();
-		$form->id              = (int) ( $row['id'] ?? 0 );
-		$form->title           = (string) ( $row['title'] ?? '' );
-		$form->slug            = (string) ( $row['slug'] ?? '' );
-		$form->description     = (string) ( $row['description'] ?? '' );
-		$form->success_message = (string) ( $row['success_message'] ?? '' );
-		$form->email_subject   = (string) ( $row['email_subject'] ?? '' );
-		$form->email_template  = (string) ( $row['email_template'] ?? '' );
-		$form->is_active       = (bool) ( $row['is_active'] ?? true );
-		$form->captcha_enabled = (bool) ( $row['captcha_enabled'] ?? true );
-		$form->locale_override = isset( $row['locale_override'] ) ? (string) $row['locale_override'] : null;
-		$form->retention_days  = (int) ( $row['retention_days'] ?? 90 );
-		$form->encrypted_dek   = (string) ( $row['encrypted_dek'] ?? '' );
-		$form->dek_iv          = (string) ( $row['dek_iv'] ?? '' );
-		$form->legal_basis     = (string) ( $row['legal_basis'] ?? 'consent' );
-		$form->purpose         = (string) ( $row['purpose'] ?? '' );
-		$form->consent_text    = (string) ( $row['consent_text'] ?? '' );
-		$form->consent_version = (int) ( $row['consent_version'] ?? 1 );
-		$form->created_at      = (string) ( $row['created_at'] ?? '' );
-		$form->updated_at      = (string) ( $row['updated_at'] ?? '' );
+		$form                   = new self();
+		$form->id               = (int) ( $row['id'] ?? 0 );
+		$form->title            = (string) ( $row['title'] ?? '' );
+		$form->slug             = (string) ( $row['slug'] ?? '' );
+		$form->description      = (string) ( $row['description'] ?? '' );
+		$form->success_message  = (string) ( $row['success_message'] ?? '' );
+		$form->email_subject    = (string) ( $row['email_subject'] ?? '' );
+		$form->email_template   = (string) ( $row['email_template'] ?? '' );
+		$form->is_active        = (bool) ( $row['is_active'] ?? true );
+		$form->captcha_enabled  = (bool) ( $row['captcha_enabled'] ?? true );
+		$form->locale_override  = isset( $row['locale_override'] ) ? (string) $row['locale_override'] : null;
+		$form->retention_days   = (int) ( $row['retention_days'] ?? 90 );
+		$form->encrypted_dek    = (string) ( $row['encrypted_dek'] ?? '' );
+		$form->dek_iv           = (string) ( $row['dek_iv'] ?? '' );
+		$form->legal_basis      = (string) ( $row['legal_basis'] ?? 'consent' );
+		$form->purpose          = (string) ( $row['purpose'] ?? '' );
+		$form->consent_text     = (string) ( $row['consent_text'] ?? '' );
+		$form->consent_version  = (int) ( $row['consent_version'] ?? 1 );
+		$form->deletion_pending = (bool) ( $row['deletion_pending'] ?? false );
+		$form->crypto_version   = (int) ( $row['crypto_version'] ?? 0 );
+		$form->crypto_mac       = isset( $row['crypto_mac'] ) ? (string) $row['crypto_mac'] : null;
+		$form->created_at       = (string) ( $row['created_at'] ?? '' );
+		$form->updated_at       = (string) ( $row['updated_at'] ?? '' );
 
 		return $form;
 	}

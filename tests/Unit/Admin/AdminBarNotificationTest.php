@@ -38,6 +38,7 @@ class AdminBarNotificationTest extends TestCase {
 
 		$this->wpdb         = Mockery::mock( 'wpdb' );
 		$this->wpdb->prefix = 'wp_';
+		$this->wpdb->last_error = '';
 		$this->wpdb->shouldReceive( 'prepare' )->byDefault()->andReturnUsing(
 			function ( string $query, ...$args ): string {
 				return vsprintf( str_replace( [ '%d', '%s' ], [ '%s', "'%s'" ], $query ), $args );
@@ -53,6 +54,7 @@ class AdminBarNotificationTest extends TestCase {
 				return $number === 1 ? $single : $plural;
 			}
 		);
+		Functions\when( 'set_transient' )->justReturn( true );
 	}
 
 	protected function tearDown(): void {
@@ -194,8 +196,14 @@ class AdminBarNotificationTest extends TestCase {
 
 		$this->access_control->shouldReceive( 'is_admin' )->andReturn( true );
 
-		// SQL returns 5 unread, non-restricted.
-		$this->wpdb->shouldReceive( 'get_var' )->once()->andReturn( '5' );
+		// SQL returns 5 unread, non-restricted, and non-pending submissions.
+		$count_sql = '';
+		$this->wpdb->shouldReceive( 'get_var' )->once()->andReturnUsing(
+			static function ( string $sql ) use ( &$count_sql ): string {
+				$count_sql = $sql;
+				return '5';
+			}
+		);
 
 		$node_args = null;
 		$bar       = $this->mock_admin_bar();
@@ -212,6 +220,9 @@ class AdminBarNotificationTest extends TestCase {
 		$this->assertStringContainsString( '5', $node_args['title'] );
 		$this->assertStringContainsString( 'dashicons-email-alt', $node_args['title'] );
 		$this->assertStringContainsString( 'dsgvo-form-submissions', $node_args['href'] );
+		$this->assertStringContainsString( 'is_restricted', $count_sql );
+		$this->assertStringContainsString( 'deletion_pending', $count_sql );
+		$this->assertStringContainsString( 'dsgvo_forms', $count_sql );
 	}
 
 	/**
@@ -309,11 +320,10 @@ class AdminBarNotificationTest extends TestCase {
 
 		$this->access_control->shouldReceive( 'is_admin' )->andReturn( true );
 
-		// Cache hit: transient returns 7 → no DB query expected.
+		// Cache hit: transient returns 7; freshness still checks pending-state existence.
 		$this->stub_transient_hit( 7 );
 
-		// DB should NOT be queried.
-		$this->wpdb->shouldNotReceive( 'get_var' );
+		$this->wpdb->shouldReceive( 'get_var' )->once()->andReturn( '0' );
 
 		$node_args = null;
 		$bar       = $this->mock_admin_bar();
@@ -331,6 +341,31 @@ class AdminBarNotificationTest extends TestCase {
 
 	/**
 	 * @test
+	 * A global pending row invalidates the cached badge count and recomputes using pending-aware SQL.
+	 */
+	public function test_global_cache_is_recomputed_when_pending_rows_exist(): void {
+		$this->stub_logged_in_user( 1 );
+		$this->access_control->shouldReceive( 'is_admin' )->andReturn( true );
+		$this->stub_transient_hit( 7 );
+		$this->wpdb->shouldReceive( 'get_var' )->twice()->andReturn( '1', '3' );
+
+		$node_args = null;
+		$bar       = $this->mock_admin_bar();
+		$bar->shouldReceive( 'add_node' )->once()->withArgs(
+			function ( array $args ) use ( &$node_args ): bool {
+				$node_args = $args;
+				return true;
+			}
+		);
+
+		$this->notification->add_notification_node( $bar );
+
+		$this->assertStringContainsString( '3', $node_args['title'] );
+		$this->assertStringNotContainsString( '7', $node_args['title'] );
+	}
+
+	/**
+	 * @test
 	 */
 	public function test_reader_count_uses_per_user_transient(): void {
 		$user_id = 50;
@@ -342,9 +377,9 @@ class AdminBarNotificationTest extends TestCase {
 		// Cache hit for per-user key.
 		$this->stub_transient_hit( 4 );
 
-		// DB should NOT be queried.
-		$this->wpdb->shouldNotReceive( 'get_col' );
-		$this->wpdb->shouldNotReceive( 'get_var' );
+		// Assigned forms and their pending state are still checked before reusing the cache.
+		$this->wpdb->shouldReceive( 'get_col' )->once()->andReturn( array( '1' ) );
+		$this->wpdb->shouldReceive( 'get_var' )->once()->andReturn( '0' );
 
 		$node_args = null;
 		$bar       = $this->mock_admin_bar();

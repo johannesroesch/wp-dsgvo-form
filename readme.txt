@@ -1,45 +1,48 @@
 === WP DSGVO Form ===
 Contributors: johannesroesch
 Tags: gdpr, contact form, encryption, privacy
-Requires at least: 6.0
-Tested up to: 7.0
+Requires at least: 6.8
+Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 1.3.0
+Stable tag: 1.4.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-GDPR-compliant contact form plugin with AES-256 encrypted data storage.
+GDPR-compliant contact form plugin with AES-256-GCM encryption of submitted form payloads.
 
 == Description ==
 
-WP DSGVO Form is a WordPress plugin for GDPR-compliant contact forms. All submissions are stored AES-256-GCM encrypted in the database.
+WP DSGVO Form is a WordPress plugin for GDPR-compliant contact forms. Form payloads are stored AES-256-GCM encrypted in the database; technical metadata such as IDs, timestamps, and status is not encrypted.
 
 **Main Features:**
 
-* AES-256-GCM encryption of all form data
+* AES-256-GCM encryption of submitted form payloads
 * Configurable form builder in the admin UI
 * Gutenberg block for easy embedding
 * CAPTCHA integration (self-hosted service)
 * Consent texts with versioning (Art. 7 GDPR)
-* Automatic data deletion after configurable retention period
+* Automatic expiry-based deletion of non-restricted submissions; Art. 18 restricted submissions are excluded
 * Recipient login with custom roles (Reader, Supervisor)
+* Irreversible "Bearbeitet" status with processor and timestamp in submission details
 * File upload with server-side encryption
-* WordPress Privacy Data Exporter/Eraser (Art. 15, 17 GDPR)
+* WordPress Privacy Data Exporter/Eraser (Art. 15, 17 GDPR; attachment metadata only in the export)
 * Audit log for Supervisor access
 
 **Privacy:**
 
-* Encryption at rest (AES-256-GCM) — data is unreadable in the database
+* Encryption at rest (AES-256-GCM) for submitted form payloads; technical metadata such as IDs, timestamps, and status remains unencrypted
 * HMAC-based blind index for data subject requests (Art. 15 GDPR)
-* Automatic deletion of expired submissions (Art. 17 GDPR)
+* Automatic expiry-based deletion of non-restricted submissions (Art. 17 GDPR); Art. 18 restricted submissions are excluded
 * Restriction of processing possible (Art. 18 GDPR)
 * Consent texts immutably versioned (Art. 7 para. 1 GDPR)
 * No external script loading — CAPTCHA widget bundled locally
 
+The automatic WordPress personal-data export includes only attachment name, MIME type, and file size—not original files. If required, the operator provides original attachments through a separately operated, identity-verified, and audited process outside this automatic export. Art. 18 restrictions, pending deletions, and other applicable legal requirements must be respected.
+
 **Requirements:**
 
 * PHP 8.1 or higher
-* WordPress 6.0 or higher
+* WordPress 6.8 or higher
 * OpenSSL PHP extension
 * DSGVO_FORM_ENCRYPTION_KEY defined in wp-config.php
 
@@ -58,7 +61,7 @@ WP DSGVO Form is a WordPress plugin for GDPR-compliant contact forms. All submis
 
 = Where is form data stored? =
 
-All form data is stored AES-256-GCM encrypted in custom database tables. Decryption only occurs on authorized access.
+Form payloads are stored AES-256-GCM encrypted in custom database tables. Technical metadata such as IDs, timestamps, and status is not encrypted. Payload decryption only occurs on authorized access.
 
 = What happens on uninstall? =
 
@@ -77,6 +80,16 @@ No. The plugin uses a self-hosted CAPTCHA service. The widget script is bundled 
 Yes. Pages with DSGVO forms should be excluded from page caching (e.g. WP Super Cache, W3 Total Cache, LiteSpeed Cache). Cached pages may contain expired CAPTCHA tokens and WordPress nonces, causing failed form submissions.
 
 == Changelog ==
+
+= 1.4.0 =
+* Added an irreversible processing marker that records who marked an unrestricted submission as processed and when.
+* Prioritized the processed status in admin and recipient lists while keeping restricted status separate.
+* Added retry-safe deletion with pending markers; pending rows are blocked from normal access and retries require deletion authorization.
+* Restricted submissions are available only for Admin/Supervisor oversight and are excluded from deletion paths.
+* Required audit events now fail closed: protected operations abort if their audit entry cannot be recorded.
+* New crypto-version-1 writes use row/context-bound AES-GCM AAD and authenticated header MACs; existing V0 headers require explicit WP-CLI baseline migration.
+* Updated Plugin Check CI matrix to WordPress 6.8–7.2, pinned the action revision, and added checks for resolved core versions and database-error output.
+* Updated JavaScript tooling and npm development dependencies; CI uses Node.js 24.15.0.
 
 = 1.3.0 =
 * Security: npm dependencies updated to 0 vulnerabilities
@@ -103,6 +116,19 @@ Yes. Pages with DSGVO forms should be excluded from page caching (e.g. WP Super 
 * Form builder, Gutenberg block, recipient login
 
 == Upgrade Notice ==
+
+= 1.4.0 =
+Requires WordPress 6.8 or later. Update WordPress before upgrading the plugin.
+
+Crypto-version-0 records without valid row MACs and an authenticated migration guard are not decrypted through normal application access. No automatic crypto-header migration is performed. Before migrating, secure backups of the database and encrypted file storage, and securely preserve the configured KEK. Independently verify a common baseline covering both backup components. The fingerprint must be the 64-character lowercase SHA-256 digest of that verified common baseline artifact or manifest; the plugin checks its format and binds it to the authenticated guard but cannot verify backup contents or prove historical integrity before that baseline.
+
+Example using an independently verified manifest that references both the database and encrypted file-storage backups:
+
+`VERIFIED_BACKUP_SHA256="$(shasum -a 256 /secure/path/verified-backup-manifest | awk '{ print $1 }')"`
+
+`wp dsgvo-form rotate-kek --migrate-crypto-headers --baseline-fingerprint="$VERIFIED_BACKUP_SHA256" --confirm-trusted-baseline --batch-size=100`
+
+The explicit, restartable migration updates header MAC metadata only; encrypted payloads are not rewritten. Existing invalid MACs cause the operation to stop, not be replaced. Run it separately from KEK rotation and lookup rehash. After KEK rotation, `--rehash-only` uses the currently configured KEK by default; alternatively, pass `--new-key=<base64-key>` with the key used in the committed rotation. Keep keys confidential; never put real keys in examples or logs.
 
 = 1.3.0 =
 Security update: npm dependencies updated, ESLint v10 compatibility, Plugin Checker fixes.

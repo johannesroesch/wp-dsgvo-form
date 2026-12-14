@@ -160,22 +160,14 @@ class HealthCheckWidget {
 	}
 
 	/**
-	 * Tests a full DEK encrypt/decrypt round-trip.
+	 * Runs the KeyManager's authenticated in-memory encryption self-test.
 	 *
 	 * @param KeyManager $key_manager Key manager instance.
 	 * @return bool True if round-trip succeeds.
 	 */
 	private function test_roundtrip( KeyManager $key_manager ): bool {
 		try {
-			$dek       = $key_manager->generate_dek();
-			$encrypted = $key_manager->encrypt_dek( $dek );
-
-			$decrypted = $key_manager->decrypt_dek(
-				$encrypted['encrypted_dek'],
-				$encrypted['dek_iv']
-			);
-
-			return hash_equals( $dek, $decrypted );
+			return $key_manager->self_test();
 		} catch ( \Throwable $e ) {
 			return false;
 		}

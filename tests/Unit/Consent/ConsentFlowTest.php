@@ -38,6 +38,7 @@ class ConsentFlowTest extends TestCase
 		global $wpdb;
 		$wpdb         = \Mockery::mock( 'wpdb' )->shouldIgnoreMissing();
 		$wpdb->prefix = 'wp_';
+		$wpdb->last_error = '';
 		return $wpdb;
 	}
 
@@ -98,8 +99,9 @@ class ConsentFlowTest extends TestCase
 
 		// get_row() returns existing consent data with old text and version 3.
 		$wpdb->shouldReceive( 'get_row' )->once()->andReturn( [
-			'consent_text'    => 'Old consent text v3',
-			'consent_version' => '3',
+			'consent_text'     => 'Old consent text v3',
+			'consent_version'  => '3',
+			'deletion_pending' => '0',
 		] );
 
 		$wpdb->shouldReceive( 'update' )->once()->andReturn( 1 );
@@ -131,8 +133,9 @@ class ConsentFlowTest extends TestCase
 
 		// get_row() returns existing consent data with SAME text.
 		$wpdb->shouldReceive( 'get_row' )->once()->andReturn( [
-			'consent_text'    => 'Same consent text',
-			'consent_version' => '5',
+			'consent_text'     => 'Same consent text',
+			'consent_version'  => '5',
+			'deletion_pending' => '0',
 		] );
 
 		$wpdb->shouldReceive( 'update' )->once()->andReturn( 1 );
@@ -301,6 +304,37 @@ class ConsentFlowTest extends TestCase
 		$captcha->shouldNotReceive( 'verify' );
 
 		$endpoint = $this->create_endpoint( $captcha );
+		$wpdb     = $this->mock_wpdb();
+		$wpdb->shouldReceive( 'prepare' )->andReturnUsing(
+			static fn ( string $query, ...$args ): string => $query
+		);
+		$wpdb->shouldReceive( 'get_row' )->andReturnUsing(
+			static function ( string $query ) use ( $form ): ?array {
+				if ( str_contains( $query, 'SHOW TABLE STATUS' ) ) {
+					return array( 'Engine' => 'InnoDB' );
+				}
+
+				if ( str_contains( $query, 'FOR UPDATE' ) ) {
+					return array(
+						'id'               => $form->id,
+						'is_active'        => 1,
+						'deletion_pending' => 0,
+						'captcha_enabled'  => 1,
+						'crypto_version'   => $form->crypto_version,
+						'crypto_mac'       => $form->crypto_mac,
+						'encrypted_dek'    => 'wrapped-dek-fixture',
+						'dek_iv'           => 'wrapped-iv-fixture',
+						'retention_days'   => $form->retention_days,
+						'legal_basis'      => 'consent',
+						'title'            => 'Consent Form',
+						'success_message'  => '',
+					);
+				}
+
+				return null;
+			}
+		);
+		$wpdb->shouldReceive( 'query' )->andReturn( true );
 
 		// Nonce must pass for consent step to be reached.
 		Functions\expect( 'wp_verify_nonce' )->andReturn( 1 );
@@ -322,6 +356,7 @@ class ConsentFlowTest extends TestCase
 		// Must be WP_Error with consent_missing — CAPTCHA never contacted.
 		$this->assertInstanceOf( \WP_Error::class, $result );
 		$this->assertSame( 'consent_missing', $result->get_error_code() );
+		$this->assertSame( 422, $result->get_error_data()['status'] );
 	}
 
 	/**

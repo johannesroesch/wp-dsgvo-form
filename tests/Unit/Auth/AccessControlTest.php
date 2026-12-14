@@ -132,6 +132,14 @@ class AccessControlTest extends TestCase {
 	 */
 	public function test_can_view_submission_returns_true_for_admin(): void {
 		$this->mock_user_can( array( 'dsgvo_form_manage' => true ) );
+		$wpdb             = \Mockery::mock( 'wpdb' );
+		$wpdb->prefix     = 'wp_';
+		$wpdb->last_error = '';
+		$wpdb->shouldReceive( 'prepare' )->once()->andReturn( 'SQL' );
+		$wpdb->shouldReceive( 'get_row' )->once()->andReturn(
+			array( 'form_id' => '42', 'is_restricted' => '0', 'submission_deletion_pending' => '0', 'form_deletion_pending' => '0' )
+		);
+		$GLOBALS['wpdb'] = $wpdb;
 
 		$ac = new AccessControl();
 
@@ -153,10 +161,10 @@ class AccessControlTest extends TestCase {
 
 		$wpdb         = \Mockery::mock( 'wpdb' );
 		$wpdb->prefix = 'wp_';
+		$wpdb->last_error = '';
 		$wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
-		// First get_var: form_id for submission = 42.
-		// Second get_var: is_recipient_of_form count = 1.
-		$wpdb->shouldReceive( 'get_var' )->andReturn( '42', '1' );
+		$wpdb->shouldReceive( 'get_row' )->andReturn( array( 'form_id' => '42', 'is_restricted' => '0', 'submission_deletion_pending' => '0', 'form_deletion_pending' => '0' ) );
+		$wpdb->shouldReceive( 'get_var' )->once()->andReturn( '1' );
 		$GLOBALS['wpdb'] = $wpdb;
 
 		$ac = new AccessControl();
@@ -179,13 +187,98 @@ class AccessControlTest extends TestCase {
 
 		$wpdb         = \Mockery::mock( 'wpdb' );
 		$wpdb->prefix = 'wp_';
+		$wpdb->last_error = '';
 		$wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
-		$wpdb->shouldReceive( 'get_var' )->andReturn( null );
+		$wpdb->shouldReceive( 'get_row' )->andReturn( null );
 		$GLOBALS['wpdb'] = $wpdb;
 
 		$ac = new AccessControl();
 
 		$this->assertFalse( $ac->can_view_submission( 3, 999 ) );
+	}
+
+	/**
+	 * @test
+	 * Readers cannot access restricted or deletion-pending submissions, even if assigned.
+	 */
+	public function test_reader_is_denied_restricted_and_pending_submissions_before_assignment_lookup(): void {
+		$this->mock_user_can(
+			array(
+				'dsgvo_form_manage'               => false,
+				'dsgvo_form_view_all_submissions'  => false,
+				'dsgvo_form_view_submissions'      => true,
+			)
+		);
+
+		$wpdb              = \Mockery::mock( 'wpdb' );
+		$wpdb->prefix      = 'wp_';
+		$wpdb->last_error  = '';
+		$wpdb->shouldReceive( 'prepare' )->twice()->andReturn( 'SQL' );
+		$wpdb->shouldReceive( 'get_row' )->twice()->andReturn(
+			array( 'form_id' => '42', 'is_restricted' => '1', 'submission_deletion_pending' => '0', 'form_deletion_pending' => '0' ),
+			array( 'form_id' => '42', 'is_restricted' => '0', 'submission_deletion_pending' => '1', 'form_deletion_pending' => '0' )
+		);
+		$wpdb->shouldNotReceive( 'get_var' );
+		$GLOBALS['wpdb'] = $wpdb;
+
+		$access = new AccessControl();
+		$this->assertFalse( $access->can_view_submission( 3, 100 ) );
+		$this->assertFalse( $access->can_view_submission( 3, 101 ) );
+	}
+
+	/**
+	 * @test
+	 * Admins and supervisors retain oversight of restricted submissions, but not pending deletions.
+	 */
+	public function test_admin_and_supervisor_can_view_restricted_but_never_pending_submissions(): void {
+		$wpdb              = \Mockery::mock( 'wpdb' );
+		$wpdb->prefix      = 'wp_';
+		$wpdb->last_error  = '';
+		$wpdb->shouldReceive( 'prepare' )->twice()->andReturn( 'SQL' );
+		$wpdb->shouldReceive( 'get_row' )->twice()->andReturn(
+			array( 'form_id' => '42', 'is_restricted' => '1', 'submission_deletion_pending' => '0', 'form_deletion_pending' => '0' ),
+			array( 'form_id' => '42', 'is_restricted' => '1', 'submission_deletion_pending' => '1', 'form_deletion_pending' => '0' )
+		);
+		$GLOBALS['wpdb'] = $wpdb;
+
+		$access = new AccessControl();
+		$this->mock_user_can( array( 'dsgvo_form_manage' => true ) );
+		$this->assertTrue( $access->can_view_submission( 1, 100 ) );
+
+		$this->mock_user_can( array( 'dsgvo_form_view_all_submissions' => true ) );
+		$this->assertFalse( $access->can_view_submission( 2, 101 ) );
+	}
+
+	/**
+	 * @test
+	 * A pending parent form closes access when the child submission itself is not pending.
+	 */
+	public function test_pending_parent_form_is_effectively_pending_for_admin_access(): void {
+		$this->mock_user_can( array( 'dsgvo_form_manage' => true ) );
+		$wpdb             = \Mockery::mock( 'wpdb' );
+		$wpdb->prefix     = 'wp_';
+		$wpdb->last_error = '';
+		$access_sql       = '';
+		$wpdb->shouldReceive( 'prepare' )
+			->once()
+			->andReturnUsing(
+				static function ( string $sql, int $submission_id ) use ( &$access_sql ): string {
+					$access_sql = $sql;
+					return $sql;
+				}
+			);
+		$wpdb->shouldReceive( 'get_row' )->once()->andReturn(
+			array(
+				'form_id'                     => '42',
+				'is_restricted'               => '0',
+				'submission_deletion_pending' => '0',
+				'form_deletion_pending'       => '1',
+			)
+		);
+		$GLOBALS['wpdb'] = $wpdb;
+
+		$this->assertFalse( ( new AccessControl() )->can_view_submission( 1, 42 ) );
+		$this->assertStringContainsString( 'dsgvo_forms', $access_sql, 'Access status must include the parent form state.' );
 	}
 
 	/**

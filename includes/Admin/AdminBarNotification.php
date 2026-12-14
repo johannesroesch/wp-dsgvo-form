@@ -17,6 +17,7 @@ namespace WpDsgvoForm\Admin;
 defined( 'ABSPATH' ) || exit;
 
 use WpDsgvoForm\Auth\AccessControl;
+use WpDsgvoForm\Models\Form;
 use WpDsgvoForm\Models\Recipient;
 use WpDsgvoForm\Models\Submission;
 
@@ -166,16 +167,19 @@ class AdminBarNotification {
 		$cache_key = 'wpdsgvo_unread_count';
 		$cached    = get_transient( $cache_key );
 
-		if ( false !== $cached ) {
+		if ( false !== $cached && ! $this->has_global_pending_rows() ) {
 			return (int) $cached;
 		}
 
 		global $wpdb;
-		$table = Submission::get_table_name();
+		$table       = Submission::get_table_name();
+		$forms_table = Form::get_table_name();
 
 		$count = (int) $wpdb->get_var(
 			$wpdb->prepare(
-				"SELECT COUNT(*) FROM `{$table}` WHERE is_read = %d AND is_restricted = %d",
+				"SELECT COUNT(*) FROM `{$table}` AS s INNER JOIN `{$forms_table}` AS f ON f.id = s.form_id WHERE s.is_read = %d AND s.is_restricted = %d AND s.deletion_pending = %d AND f.deletion_pending = %d",
+				0,
+				0,
 				0,
 				0
 			)
@@ -197,12 +201,11 @@ class AdminBarNotification {
 	private function get_reader_unread_count( int $user_id ): int {
 		$cache_key = 'wpdsgvo_unread_count_' . $user_id;
 		$cached    = get_transient( $cache_key );
+		$form_ids  = Recipient::get_form_ids_for_user( $user_id );
 
-		if ( false !== $cached ) {
+		if ( false !== $cached && ! $this->has_pending_rows_for_forms( $form_ids ) ) {
 			return (int) $cached;
 		}
-
-		$form_ids = Recipient::get_form_ids_for_user( $user_id );
 
 		if ( empty( $form_ids ) ) {
 			set_transient( $cache_key, 0, self::CACHE_TTL );
@@ -213,6 +216,51 @@ class AdminBarNotification {
 		set_transient( $cache_key, $count, self::CACHE_TTL );
 
 		return $count;
+	}
+
+	/**
+	 * Invalidates cached global counts while any submission/form is pending.
+	 *
+	 * @return bool True if a pending row exists or the state query fails.
+	 */
+	private function has_global_pending_rows(): bool {
+		global $wpdb;
+		$submissions_table = Submission::get_table_name();
+		$forms_table       = Form::get_table_name();
+		$pending           = $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT EXISTS(SELECT 1 FROM `{$submissions_table}` AS s INNER JOIN `{$forms_table}` AS f ON f.id = s.form_id WHERE s.deletion_pending = %d OR f.deletion_pending = %d)",
+				1,
+				1
+			)
+		);
+
+		return '' !== $wpdb->last_error || 1 === (int) $pending;
+	}
+
+	/**
+	 * Invalidates a cached Reader count while one of their forms has pending rows.
+	 *
+	 * @param int[] $form_ids Forms assigned to the Reader.
+	 * @return bool True if a pending row exists or the state query fails.
+	 */
+	private function has_pending_rows_for_forms( array $form_ids ): bool {
+		if ( empty( $form_ids ) ) {
+			return false;
+		}
+
+		global $wpdb;
+		$submissions_table = Submission::get_table_name();
+		$forms_table       = Form::get_table_name();
+		$placeholders      = implode( ',', array_fill( 0, count( $form_ids ), '%d' ) );
+		$sql               = "SELECT EXISTS(SELECT 1 FROM `{$submissions_table}` AS s INNER JOIN `{$forms_table}` AS f ON f.id = s.form_id WHERE s.form_id IN ({$placeholders}) AND (s.deletion_pending = %d OR f.deletion_pending = %d))";
+		$values            = array_merge( array_map( 'intval', $form_ids ), array( 1, 1 ) );
+		$pending           = $wpdb->get_var(
+			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Trusted table names and an integer-only IN clause are prepared with matching values below.
+			$wpdb->prepare( $sql, ...$values )
+		);
+
+		return '' !== $wpdb->last_error || 1 === (int) $pending;
 	}
 
 	/**

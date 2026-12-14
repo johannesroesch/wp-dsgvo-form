@@ -31,6 +31,9 @@ class ActivatorTest extends TestCase {
 		$wpdb->shouldReceive( 'get_charset_collate' )
 			->andReturn( 'DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci' );
 		$wpdb->shouldReceive( 'get_results' )->byDefault()->andReturn( array() );
+		$wpdb->shouldReceive( 'esc_like' )->byDefault()->andReturnUsing(
+			static fn ( string $value ): string => addcslashes( $value, '_%\\' )
+		);
 
 		$GLOBALS['wpdb'] = $wpdb;
 
@@ -70,6 +73,14 @@ class ActivatorTest extends TestCase {
 		Functions\expect( 'get_option' )
 			->once()
 			->with( 'wpdsgvo_processing_schema_version', '0' )
+			->andReturn( '1' );
+		Functions\expect( 'get_option' )
+			->once()
+			->with( 'wpdsgvo_deletion_schema_version', '0' )
+			->andReturn( '1' );
+		Functions\expect( 'get_option' )
+			->once()
+			->with( 'wpdsgvo_crypto_mac_schema_version', '0' )
 			->andReturn( '1' );
 	}
 
@@ -335,6 +346,191 @@ class ActivatorTest extends TestCase {
 		$this->assertStringContainsString( 'consent_timestamp', $submissions_sql );
 		$this->assertStringContainsString( 'consent_text_version', $submissions_sql );
 		$this->assertStringContainsString( 'expires_at', $submissions_sql );
+	}
+
+	/**
+	 * @test
+	 * Both parent forms and child submissions persist retry markers in schema.
+	 */
+	public function test_form_and_submission_tables_have_deletion_pending_columns(): void {
+		$this->stub_activation_deps( array( 'dbDelta' ) );
+
+		$forms_sql       = '';
+		$submissions_sql = '';
+		Functions\expect( 'dbDelta' )->andReturnUsing(
+			function ( string $sql ) use ( &$forms_sql, &$submissions_sql ): array {
+				if ( str_contains( $sql, 'dsgvo_forms' ) && ! str_contains( $sql, 'form_recipients' ) ) {
+					$forms_sql = $sql;
+				}
+				if ( str_contains( $sql, 'dsgvo_submissions' ) && ! str_contains( $sql, 'submission_files' ) ) {
+					$submissions_sql = $sql;
+				}
+				return array();
+			}
+		);
+
+		Activator::activate();
+
+		$this->assertMatchesRegularExpression( '/deletion_pending tinyint\(1\) NOT NULL DEFAULT 0/', $forms_sql );
+		$this->assertMatchesRegularExpression( '/deletion_pending tinyint\(1\) NOT NULL DEFAULT 0/', $submissions_sql );
+	}
+
+	/**
+	 * @test
+	 * Each one-time schema guard remains independent. A failed SHOW COLUMNS
+	 * inspection is retried and cannot stamp the migration as complete.
+	 */
+	public function test_deletion_schema_guard_retries_after_inspection_failure_independently(): void {
+		[ $wpdb, $state ] = $this->make_schema_migration_wpdb(
+			array(
+				'wp_dsgvo_forms'            => array( 'id', 'deletion_pending', 'crypto_version' ),
+				'wp_dsgvo_submissions'      => array( 'id', 'deletion_pending', 'crypto_version' ),
+				'wp_dsgvo_submission_files' => array( 'id', 'crypto_version' ),
+			),
+			true
+		);
+		$GLOBALS['wpdb'] = $wpdb;
+		Functions\expect( 'get_option' )->twice()
+			->with( 'wpdsgvo_deletion_schema_version', '0' )
+			->andReturn( '0', '0' );
+		Functions\expect( 'get_option' )->never()->with( 'wpdsgvo_crypto_mac_schema_version', '0' );
+		$updated_guards = array();
+		Functions\expect( 'update_option' )->once()->andReturnUsing(
+			function ( string $name, string $value ) use ( &$updated_guards ): bool {
+				$updated_guards[] = array( $name, $value );
+				return true;
+			}
+		);
+
+		Activator::maybe_migrate_deletion_schema();
+		$this->assertSame( array(), $updated_guards, 'An unverified column inspection must not stamp the deletion guard.' );
+
+		Activator::maybe_migrate_deletion_schema();
+
+		$this->assertSame( array( array( 'wpdsgvo_deletion_schema_version', '1' ) ), $updated_guards );
+		$this->assertSame( 7, $state->show_columns_reads );
+	}
+
+	/**
+	 * @test
+	 * Crypto schema migration guard can retry without reading or stamping the
+	 * deletion migration guard. This exercises schema verification only.
+	 */
+	public function test_crypto_mac_schema_guard_retries_without_touching_deletion_guard(): void {
+		[ $wpdb, $state ] = $this->make_schema_migration_wpdb(
+			array(
+				'wp_dsgvo_forms'            => array( 'id', 'crypto_mac' ),
+				'wp_dsgvo_submissions'      => array( 'id', 'crypto_mac' ),
+				'wp_dsgvo_submission_files' => array( 'id', 'crypto_mac', 'crypto_cipher_hash' ),
+			),
+			true
+		);
+		$GLOBALS['wpdb'] = $wpdb;
+		Functions\expect( 'get_option' )->twice()
+			->with( 'wpdsgvo_crypto_mac_schema_version', '0' )
+			->andReturn( '0', '0' );
+		Functions\expect( 'get_option' )->never()->with( 'wpdsgvo_deletion_schema_version', '0' );
+		$updated_guards = array();
+		Functions\expect( 'update_option' )->once()->andReturnUsing(
+			function ( string $name, string $value ) use ( &$updated_guards ): bool {
+				$updated_guards[] = array( $name, $value );
+				return true;
+			}
+		);
+
+		Activator::maybe_migrate_crypto_mac_schema();
+		$this->assertSame( array(), $updated_guards, 'A failed schema inspection cannot stamp the crypto-MAC guard.' );
+
+		Activator::maybe_migrate_crypto_mac_schema();
+
+		$this->assertSame( array( array( 'wpdsgvo_crypto_mac_schema_version', '1' ) ), $updated_guards );
+		$this->assertSame( 7, $state->show_columns_reads );
+	}
+
+	/** @test */
+	public function test_deletion_schema_migration_does_not_inspect_columns_when_table_is_missing(): void {
+		[ $wpdb, $state ] = $this->make_schema_migration_wpdb(
+			array(),
+			false,
+			false
+		);
+		$GLOBALS['wpdb'] = $wpdb;
+		Functions\expect( 'get_option' )->once()->with( 'wpdsgvo_deletion_schema_version', '0' )->andReturn( '0' );
+		Functions\expect( 'update_option' )->never();
+		$wpdb->shouldNotReceive( 'get_results' );
+		$wpdb->shouldNotReceive( 'get_var' );
+
+		Activator::maybe_migrate_deletion_schema();
+
+		$this->assertSame( 0, $state->show_columns_reads );
+	}
+
+	/** @test */
+	public function test_deletion_schema_guard_stays_unset_when_add_column_query_fails(): void {
+		[ $wpdb, $state ] = $this->make_schema_migration_wpdb(
+			array(
+				'wp_dsgvo_forms'            => array( 'id' ),
+				'wp_dsgvo_submissions'      => array( 'id', 'deletion_pending', 'crypto_version' ),
+				'wp_dsgvo_submission_files' => array( 'id', 'crypto_version' ),
+			),
+			false,
+			true,
+			true
+		);
+		$GLOBALS['wpdb'] = $wpdb;
+		Functions\expect( 'get_option' )->once()->with( 'wpdsgvo_deletion_schema_version', '0' )->andReturn( '0' );
+		Functions\expect( 'update_option' )->never();
+
+		Activator::maybe_migrate_deletion_schema();
+
+		$this->assertSame( 1, $state->show_columns_reads );
+		$this->assertContains( 'wp_dsgvo_forms:deletion_pending', $state->alter_attempts );
+	}
+
+	/** @test */
+	public function test_schema_guard_stays_unset_when_verification_inspection_fails(): void {
+		[ $wpdb, $state ] = $this->make_schema_migration_wpdb(
+			array(
+				'wp_dsgvo_forms'            => array( 'id', 'deletion_pending', 'crypto_version' ),
+				'wp_dsgvo_submissions'      => array( 'id', 'deletion_pending', 'crypto_version' ),
+				'wp_dsgvo_submission_files' => array( 'id', 'crypto_version' ),
+			),
+			false,
+			true,
+			false,
+			4
+		);
+		$GLOBALS['wpdb'] = $wpdb;
+		Functions\expect( 'get_option' )->once()->with( 'wpdsgvo_deletion_schema_version', '0' )->andReturn( '0' );
+		Functions\expect( 'update_option' )->never();
+
+		Activator::maybe_migrate_deletion_schema();
+
+		$this->assertSame( 4, $state->show_columns_reads );
+	}
+
+	/** @test */
+	public function test_schema_guard_stays_unset_when_verification_still_lacks_columns(): void {
+		[ $wpdb, $state ] = $this->make_schema_migration_wpdb(
+			array(
+				'wp_dsgvo_forms'            => array( 'id' ),
+				'wp_dsgvo_submissions'      => array( 'id', 'deletion_pending', 'crypto_version' ),
+				'wp_dsgvo_submission_files' => array( 'id', 'crypto_version' ),
+			),
+			false,
+			true,
+			false,
+			null,
+			true
+		);
+		$GLOBALS['wpdb'] = $wpdb;
+		Functions\expect( 'get_option' )->once()->with( 'wpdsgvo_deletion_schema_version', '0' )->andReturn( '0' );
+		Functions\expect( 'update_option' )->never();
+
+		Activator::maybe_migrate_deletion_schema();
+
+		$this->assertSame( 4, $state->show_columns_reads );
+		$this->assertNotContains( 'wp_dsgvo_forms:deletion_pending', $state->columns_by_table['wp_dsgvo_forms'] );
 	}
 
 	/**
@@ -610,6 +806,100 @@ class ActivatorTest extends TestCase {
 			'similar table name' => array( 'wp_dsgvo_submissions_archive' ),
 			'null table name'    => array( null ),
 		);
+	}
+
+	/**
+	 * Creates a test-only wpdb schema catalog with one injected first inspection failure.
+	 *
+	 * @param array<string, string[]> $columns_by_table Existing fixture column names.
+	 * @param bool                    $fail_first_show  Return null for the first SHOW COLUMNS.
+	 * @return array{object, object}
+	 */
+	private function make_schema_migration_wpdb(
+		array $columns_by_table,
+		bool $fail_first_show,
+		bool $table_exists = true,
+		bool $fail_alter = false,
+		?int $fail_show_read = null,
+		bool $ignore_alter_effect = false
+	): array {
+		$state                        = (object) array(
+			'columns_by_table'   => $columns_by_table,
+			'lookup_table'       => null,
+			'suppress_errors'    => false,
+			'fail_first_show'    => $fail_first_show,
+			'table_exists'       => $table_exists,
+			'fail_alter'         => $fail_alter,
+			'fail_show_read'     => $fail_show_read,
+			'ignore_alter_effect' => $ignore_alter_effect,
+			'show_columns_reads' => 0,
+			'alter_attempts'     => array(),
+		);
+		$wpdb                         = Mockery::mock( 'wpdb' );
+		$wpdb->prefix                 = 'wp_';
+		$wpdb->last_error             = '';
+		$wpdb->shouldReceive( 'esc_like' )->byDefault()->andReturnUsing(
+			static fn ( string $table ): string => addcslashes( $table, '_%\\' )
+		);
+		$wpdb->shouldReceive( 'prepare' )->byDefault()->andReturnUsing(
+			static function ( string $sql, ...$args ) use ( $state ): string {
+				if ( str_starts_with( $sql, 'SHOW TABLES LIKE' ) ) {
+					$state->lookup_table = stripcslashes( (string) $args[0] );
+					return 'SHOW TABLES LIKE';
+				}
+				return vsprintf( str_replace( array( '%d', '%s' ), '%s', $sql ), $args );
+			}
+		);
+		$wpdb->shouldReceive( 'suppress_errors' )->byDefault()->andReturnUsing(
+			static function ( ?bool $suppress = null ) use ( $state ): bool {
+				$previous = $state->suppress_errors;
+				if ( null !== $suppress ) {
+					$state->suppress_errors = $suppress;
+				}
+				return $previous;
+			}
+		);
+		$wpdb->shouldReceive( 'query' )->byDefault()->andReturnUsing(
+			static function ( string $sql ) use ( $state ) {
+				if ( str_starts_with( $sql, 'SHOW TABLES LIKE' ) ) {
+					return $state->table_exists ? 1 : 0;
+				}
+				if ( str_starts_with( $sql, 'ALTER TABLE' ) && preg_match( '/ALTER TABLE `([^`]+)` ADD COLUMN `([^`]+)`/', $sql, $matches ) ) {
+					$state->alter_attempts[] = $matches[1] . ':' . $matches[2];
+					if ( $state->fail_alter ) {
+						return false;
+					}
+					if ( ! $state->ignore_alter_effect ) {
+						$state->columns_by_table[ $matches[1] ][] = $matches[2];
+					}
+				}
+				return 0;
+			}
+		);
+		$wpdb->shouldReceive( 'get_var' )->byDefault()->andReturnUsing(
+			static fn (): ?string => $state->lookup_table
+		);
+		$wpdb->shouldReceive( 'get_results' )->byDefault()->andReturnUsing(
+			static function ( string $sql ) use ( $state ): ?array {
+				if ( ! preg_match( '/SHOW COLUMNS FROM `([^`]+)`/', $sql, $matches ) ) {
+					return array();
+				}
+				++$state->show_columns_reads;
+				if ( $state->fail_first_show ) {
+					$state->fail_first_show = false;
+					return null;
+				}
+				if ( $state->show_columns_reads === $state->fail_show_read ) {
+					return null;
+				}
+				$table = $matches[1];
+				return array_map(
+					static fn ( string $column ): array => array( 'Field' => $column ),
+					$state->columns_by_table[ $table ] ?? array()
+				);
+			}
+		);
+		return array( $wpdb, $state );
 	}
 
 	/**
@@ -1171,4 +1461,5 @@ class ActivatorTest extends TestCase {
 		$this->assertStringContainsString( "'reader'", $recipients_sql );
 		$this->assertStringContainsString( 'role_justification', $recipients_sql );
 	}
+
 }

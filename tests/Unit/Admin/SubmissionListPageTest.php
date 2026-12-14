@@ -136,15 +136,15 @@ class SubmissionListPageTest extends TestCase {
 		} );
 		Functions\when( 'check_admin_referer' )->justReturn( 1 );
 
-		// Submission::find(42) returns a restricted submission.
-		$sub_row = $this->make_submission_row( [
-			'id'            => '42',
-			'form_id'       => '10',
-			'is_restricted' => '1',
-		] );
-
 		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
-		$this->wpdb->shouldReceive( 'get_row' )->andReturn( $sub_row );
+		$this->wpdb->shouldReceive( 'get_row' )->andReturn(
+			array(
+				'form_id'                     => '10',
+				'is_restricted'               => '1',
+				'submission_deletion_pending' => '0',
+				'form_deletion_pending'       => '0',
+			)
+		);
 
 		// add_settings_error should be called with the locked error.
 		$error_captured = null;
@@ -161,7 +161,7 @@ class SubmissionListPageTest extends TestCase {
 
 		// Deleter must NOT be called for restricted submissions.
 		$this->deleter->shouldNotReceive( 'delete' );
-		$this->audit_logger->shouldNotReceive( 'log' );
+		$this->audit_logger->shouldNotReceive( 'require_log' );
 
 		$this->invoke_handle_single_delete();
 
@@ -186,21 +186,18 @@ class SubmissionListPageTest extends TestCase {
 		Functions\when( 'check_admin_referer' )->justReturn( 1 );
 		Functions\when( 'get_current_user_id' )->justReturn( 7 );
 
-		// Submission::find(42) returns an unrestricted submission.
-		$sub_row = $this->make_submission_row( [
-			'id'            => '42',
-			'form_id'       => '10',
-			'is_restricted' => '0',
-		] );
-
 		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
-		$this->wpdb->shouldReceive( 'get_row' )->andReturn( $sub_row );
+		$this->wpdb->shouldReceive( 'get_row' )->andReturn(
+			array(
+				'form_id'                     => '10',
+				'is_restricted'               => '0',
+				'submission_deletion_pending' => '0',
+				'form_deletion_pending'       => '0',
+			)
+		);
 
-		// Audit logger should be called BEFORE deletion.
-		$this->audit_logger->shouldReceive( 'log' )
-			->once()
-			->with( 7, 'delete', 42, 10 )
-			->andReturn( true );
+		// The coordinator owns audit logging; the page must not emit a duplicate event.
+		$this->audit_logger->shouldNotReceive( 'require_log' );
 
 		// Deleter should be called for unrestricted submission.
 		$this->deleter->shouldReceive( 'delete' )
@@ -225,6 +222,41 @@ class SubmissionListPageTest extends TestCase {
 		$this->assertNotNull( $success_captured, 'add_settings_error should have been called for success.' );
 		$this->assertSame( 'submission_deleted', $success_captured['code'] );
 		$this->assertSame( 'success', $success_captured['type'] );
+	}
+
+	/**
+	 * @test
+	 * A deleter failure reports an error, never success, and the page does not duplicate coordinator auditing.
+	 */
+	public function test_single_delete_failure_never_reports_success_or_duplicates_audit(): void {
+		$this->setup_delete_get( 42 );
+		Functions\when( 'current_user_can' )->justReturn( true );
+		Functions\when( 'absint' )->alias( static fn ( $value ): int => abs( (int) $value ) );
+		Functions\when( 'check_admin_referer' )->justReturn( 1 );
+		Functions\when( 'get_current_user_id' )->justReturn( 7 );
+		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
+		$this->wpdb->shouldReceive( 'get_row' )->once()->andReturn(
+			array(
+				'form_id'                     => '10',
+				'is_restricted'               => '0',
+				'submission_deletion_pending' => '0',
+				'form_deletion_pending'       => '0',
+			)
+		);
+		$this->audit_logger->shouldNotReceive( 'require_log' );
+		$this->deleter->shouldReceive( 'delete' )->once()->with( 42 )->andReturn( false );
+		$notice = null;
+		Functions\when( 'add_settings_error' )->alias(
+			static function ( string $setting, string $code, string $message, string $type ) use ( &$notice ): void {
+				$notice = array( $code, $message, $type );
+			}
+		);
+
+		$this->invoke_handle_single_delete();
+
+		$this->assertSame( 'submission_delete_failed', $notice[0] );
+		$this->assertSame( 'error', $notice[2] );
+		$this->assertStringNotContainsString( 'wurde geloescht', $notice[1] );
 	}
 
 	// ------------------------------------------------------------------
@@ -274,7 +306,7 @@ class SubmissionListPageTest extends TestCase {
 
 		// Neither deleter nor audit logger should be called.
 		$this->deleter->shouldNotReceive( 'delete' );
-		$this->audit_logger->shouldNotReceive( 'log' );
+		$this->audit_logger->shouldNotReceive( 'require_log' );
 
 		$this->invoke_handle_single_delete();
 
@@ -290,7 +322,7 @@ class SubmissionListPageTest extends TestCase {
 
 		// Deleter must NOT be called.
 		$this->deleter->shouldNotReceive( 'delete' );
-		$this->audit_logger->shouldNotReceive( 'log' );
+		$this->audit_logger->shouldNotReceive( 'require_log' );
 
 		$this->invoke_handle_single_delete();
 
@@ -311,7 +343,7 @@ class SubmissionListPageTest extends TestCase {
 
 		// Deleter must NOT be called for ID 0.
 		$this->deleter->shouldNotReceive( 'delete' );
-		$this->audit_logger->shouldNotReceive( 'log' );
+		$this->audit_logger->shouldNotReceive( 'require_log' );
 
 		$this->invoke_handle_single_delete();
 

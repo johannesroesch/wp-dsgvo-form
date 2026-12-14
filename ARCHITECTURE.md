@@ -2,10 +2,10 @@
 
 > WordPress-Plugin für DSGVO-konforme Formulare mit AES-256-GCM-verschlüsselter Speicherung
 
-**Version:** 2.2.0
-**Stand:** 2026-04-20
+**Version:** 1.4.0 (Release-Ziel)
+**Stand:** 2026-12-11
 **Architekt:** architect
-**Status:** FREIGEGEBEN — Verbindlich für alle Entwickler
+**Status:** FREIGEGEBEN — Architekturreferenz für die Release-Vorbereitung 1.4.0
 
 ---
 
@@ -35,7 +35,7 @@
 | Parameter | Wert |
 |-----------|------|
 | PHP-Version | >= 8.1 (strict_types Pflicht) |
-| WordPress-Version | >= 6.4 |
+| WordPress-Version | >= 6.8; Kompatibilität getestet von 6.8 bis 7.2 (Release-Ziel 1.4.0) |
 | Verschlüsselung | AES-256-GCM (openssl) |
 | KEK-Konstante | `DSGVO_FORM_ENCRYPTION_KEY` in wp-config.php |
 | Externe PHP-Dependencies | Keine (self-contained) |
@@ -197,6 +197,8 @@ wp-dsgvo-form/
 | `retention_days` | `INT UNSIGNED NOT NULL DEFAULT 90` | Auto-Löschung (Min: 1, Max: 3650) |
 | `captcha_enabled` | `TINYINT(1) DEFAULT 1` | CAPTCHA pro Formular ein/aus |
 | `has_special_categories` | `TINYINT(1) DEFAULT 0` | Art. 9 DSGVO Flag |
+| `encrypted_dek` | `TEXT NOT NULL` | Form-DEK, mit dem KEK verschlüsselt |
+| `dek_iv` | `VARCHAR(48) NOT NULL` | Base64-kodierter IV für den KEK-Wrapper des Form-DEK |
 | `created_at` | `DATETIME DEFAULT CURRENT_TIMESTAMP` | |
 | `updated_at` | `DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP` | |
 
@@ -231,7 +233,9 @@ wp-dsgvo-form/
 | `id` | `BIGINT UNSIGNED AUTO_INCREMENT` | PK (nur intern) |
 | `uuid` | `VARCHAR(36) NOT NULL` | Öffentlicher Identifier (IDOR-Schutz) |
 | `form_id` | `BIGINT UNSIGNED NOT NULL` | FK → forms |
-| `encrypted_data` | `LONGTEXT NOT NULL` | `base64(iv(12) + tag(16) + ciphertext)` |
+| `encrypted_data` | `LONGTEXT NOT NULL` | Base64-kodierter AES-256-GCM-Ciphertext der Formularfelder |
+| `iv` | `VARCHAR(48) NOT NULL` | Base64-kodierter Submission-IV |
+| `auth_tag` | `VARCHAR(48) NOT NULL` | Base64-kodierter GCM-Authentifizierungstag |
 | `email_lookup_hash` | `VARCHAR(64)` | HMAC-SHA256 der E-Mail (Art. 15/17 Suche) |
 | `consent_version_id` | `BIGINT UNSIGNED` | FK → consent_versions |
 | `consent_locale` | `VARCHAR(10) NOT NULL DEFAULT ''` | Sprache der Einwilligung |
@@ -335,41 +339,38 @@ php_flag engine off
 - PHP-native: `openssl_encrypt()` / `openssl_decrypt()` mit `aes-256-gcm`
 - GCM Authentication Tag verhindert Manipulation
 
-### 3.2 Schlüsselverwaltung: Einzelner Schlüssel in wp-config.php
+### 3.2 Schlüsselverwaltung: Envelope Encryption
 
-```
-DSGVO_FORM_ENCRYPTION_KEY (in wp-config.php)
-└── 256-Bit, base64-kodiert
-└── Generiert bei Plugin-Aktivierung: base64_encode(random_bytes(32))
-└── HMAC-Key wird abgeleitet: hash_hkdf('sha256', $key, 32, 'hmac-lookup')
-```
+`DSGVO_FORM_ENCRYPTION_KEY` ist ein vom Betreiber manuell in `wp-config.php` zu definierender, base64-kodierter KEK (32 Byte). Das Plugin schreibt den Schlüssel nicht automatisch in `wp-config.php`; fehlt er, zeigt der Admin eine Einrichtungsmeldung an und verschlüsselungsabhängige Vorgänge schlagen fail-closed fehl.
 
-**Entscheidung:** Kein Envelope Encryption. Begründung: In einem WordPress-Kontext bietet Envelope Encryption keinen substantiellen Sicherheitsgewinn — wenn ein Angreifer DB-Zugriff hat, erreicht er typischerweise auch das Filesystem. Die zusätzliche Komplexität erhöht die Fehleranfälligkeit. (Security-Expert-Empfehlung)
-
-### 3.3 Verschlüsselungsformat
-
-```
-encrypted_data = base64( iv(12 bytes) || auth_tag(16 bytes) || ciphertext )
+```text
+DSGVO_FORM_ENCRYPTION_KEY (KEK, wp-config.php)
+└── umhüllt pro Formular einen zufälligen Form-DEK (32 Byte)
+    ├── verschlüsselt Einsendungsdaten mit AES-256-GCM
+    └── umhüllt pro Datei einen zufälligen File-DEK (32 Byte)
+        └── verschlüsselt den Dateiinhalt mit AES-256-GCM
 ```
 
-Eine einzige Spalte statt separater IV/Tag-Spalten — einfacheres Schema, keine Gefahr mismatched IV/Daten.
+Form-DEKs werden in `dsgvo_forms.encrypted_dek` und `dek_iv` abgelegt. Einsendungsdaten werden mit dem Form-DEK verschlüsselt. Für eine Datei wird ein eigener File-DEK erzeugt und mit dem Form-DEK geschützt; dessen verpackter Ciphertext wird in `dsgvo_submission_files.encrypted_key` gespeichert. Der HMAC-Lookup-Key wird getrennt vom Datenverschlüsselungspfad mit `hash_hmac('sha256', $context, $kek, true)` abgeleitet.
+
+### 3.3 Speicherformat der Einsendungen
+
+Persistierte Kryptodaten tragen eine explizite Version und einen KEK-abgeleiteten MAC; neue V1-Daten binden den Datensatzkontext zusätzlich als GCM-AAD ein. Bestehende V0-Payloads bleiben unverändert und werden nur nach einer explizit gestarteten, abgeschlossenen Header-MAC-Migration gelesen. Diese Migration setzt eine zuvor extern verifizierte Integritäts-Baseline voraus. Ihr Fingerprint verifiziert keine historische Unverändertheit vor diesem vertrauenswürdigen Ausgangspunkt. Ohne gültigen Migrations-Guard werden V0-Daten nicht entschlüsselt; unbekannte Versionen und Authentifizierungsfehler führen nie zu einem V0-Fallback.
+
+`EncryptionService::encrypt()` liefert separat base64-kodierte Werte für Ciphertext, 12-Byte-IV und 16-Byte-GCM-Tag. Sie werden in `dsgvo_submissions.encrypted_data`, `iv` und `auth_tag` gespeichert. Die Formularfelder werden zuvor als JSON serialisiert und mit dem entschlüsselten Form-DEK verschlüsselt.
 
 ### 3.4 Verschlüsselungsablauf
 
 ```php
-// Verschlüsseln:
-$key = base64_decode(DSGVO_FORM_ENCRYPTION_KEY);
-$iv = random_bytes(12);                    // 96 Bit für GCM
-$tag = '';
-$ciphertext = openssl_encrypt($plaintext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag);
-return base64_encode($iv . $tag . $ciphertext);
+// Form-DEK erzeugen und mit dem KEK umhüllen:
+$dek = $key_manager->generate_dek();
+$wrapped_dek = $key_manager->encrypt_dek($dek);
+// Speichern: wrapped_dek['encrypted_dek'] + wrapped_dek['dek_iv'].
 
-// Entschlüsseln:
-$data = base64_decode($encoded);
-$iv = substr($data, 0, 12);
-$tag = substr($data, 12, 16);
-$ciphertext = substr($data, 28);
-return openssl_decrypt($ciphertext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag);
+// Submission: Form-DEK entschlüsseln, JSON-Daten mit neuem IV verschlüsseln.
+$dek = $key_manager->decrypt_dek($form->encrypted_dek, $form->dek_iv);
+$encrypted = $encryption->encrypt($json, $dek);
+// Speichern: $encrypted['ciphertext'], ['iv'] und ['tag'] in getrennten Spalten.
 ```
 
 ### 3.5 Was wird verschlüsselt
@@ -381,24 +382,21 @@ return openssl_decrypt($ciphertext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, 
 | form_id, submitted_at | Nein | Nötig für Queries |
 | Consent-Text/-Version | Nein | DSGVO-Nachweis (SEC-ENC-11) |
 | email_lookup_hash | Nein | HMAC-Hash, kein Klartext |
+| `processed_by`, `processed_at` | Nein | Interne Workflow-Metadaten zur Bearbeitung |
 | Audit-Log | Nein | Compliance-Nachweis |
 
-### 3.6 Datei-Verschlüsselung (Streaming)
+### 3.6 Datei-Verschlüsselung
 
-Dateien werden in **8 KB Chunks** verschlüsselt (Peak Memory < 2 MB):
+`FileHandler` liest den gesamten Uploadinhalt in den Speicher ein und übergibt ihn an `EncryptionService::encrypt_file()`. Dafür wird ein eigener File-DEK erzeugt; der Dateiinhalt wird als Ganzes mit AES-256-GCM verschlüsselt. Die temporäre Klartextdatei wird anschließend gelöscht. Es findet aktuell keine Chunk-/Streaming-Verschlüsselung statt.
 
-```
-Datei → chunk(8KB) → AES-256-GCM(chunk) → Encrypted File
-```
-
-Die Methoden `encrypt_file()` / `decrypt_file()` sind Teil des `EncryptionService` (keine separate FileEncryptor-Klasse). `FileHandler` nutzt den `EncryptionService` via Constructor Injection.
+Für die Ablage verpackt `FileHandler` die rohen Komponenten als `ciphertext || IV || tag` in einer Datei. Der File-DEK wird separat mit dem Form-DEK umhüllt und als `encrypted_key` gespeichert. `encrypt_file()` und `decrypt_file()` sind Methoden des `EncryptionService`; `FileHandler` nutzt ihn per Constructor Injection.
 
 ### 3.7 HMAC Lookup-Hash
 
 Für DSGVO Art. 15/17 (Auskunft/Löschung) ohne Bulk-Entschlüsselung:
 
 ```php
-$hmac_key = hash_hkdf('sha256', $encryption_key, 32, 'hmac-lookup');
+$hmac_key = hash_hmac('sha256', 'dsgvo_form_lookup_hash_key', $kek, true);
 $email_lookup_hash = hash_hmac('sha256', strtolower(trim($email)), $hmac_key);
 ```
 
@@ -407,8 +405,8 @@ HMAC (nicht einfacher SHA-256) — Rainbow-Table-resistent.
 ### 3.8 Fail-Closed
 
 Wenn `DSGVO_FORM_ENCRYPTION_KEY` nicht in wp-config.php definiert:
-- Admin-Notice: "Verschlüsselungsschlüssel fehlt — Plugin deaktiviert"
-- Formular-Submission blockiert
+- Admin-Notice mit Einrichtungshinweis
+- Verschlüsselungsabhängige Formular-Submission schlägt fail-closed fehl (HTTP 503)
 - Entschlüsselung nicht möglich
 - **Kein Fallback-Key, niemals**
 
@@ -585,20 +583,17 @@ _honeypot:      (muss leer sein)
 files[upload]:  (Datei)
 ```
 
-**Validierungsreihenfolge:**
-1. Nonce prüfen (`wp_verify_nonce`)
-2. Honeypot prüfen (muss leer sein)
-3. CAPTCHA-Token verifizieren (fail-closed, 5s Timeout)
-4. Formular aktiv prüfen
-5. Consent-Text in aktueller Locale vorhanden? (fail-closed)
-6. Pflichtfelder + Feldtyp-Validierung
-7. Datei-Upload-Validierung (MIME, Größe)
-8. Einwilligungs-Checkbox prüfen (Hard-Block bei legal_basis = 'consent')
-9. Verschlüsseln + speichern
-10. `expires_at` berechnen: `submitted_at + retention_days`
-11. `email_lookup_hash` generieren (falls E-Mail-Feld vorhanden)
-12. E-Mail-Benachrichtigung senden
-13. Response: `201 { success: true, message: "..." }`
+**Aktuelle Verarbeitungsreihenfolge:**
+1. Verschlüsselungsschlüssel-Verfügbarkeit prüfen; bei fehlendem oder ungültigem Schlüssel fail-closed antworten.
+2. Request-Parameter und Formular laden, dann den formularspezifischen Nonce prüfen. Vor erfolgreicher Nonce-Prüfung werden weder IP aufgelöst noch Rate-Limit-Zustände gelesen oder geschrieben.
+3. Einen kurzen InnoDB-Preflight ausführen: Formular unter Row-Lock frisch laden und Aktiv-/Löschstatus prüfen. Bei `legal_basis = 'consent'` außerdem die erforderliche Checkbox, Locale und Consent-Version prüfen.
+4. Nur bei gültiger Einwilligung die Rate-Limit-Snapshot-Daten anhand eines HMAC-Pseudonyms lesen. Bei Vertragsformularen (`legal_basis = 'contract'`) erfolgen keine IP-Auflösung, HMAC-Bildung oder Rate-Transient-Zugriffe. Preflight committen und den Row-Lock freigeben.
+5. CAPTCHA-Token verifizieren, sofern CAPTCHA für Formular und Installation aktiviert ist (fail-closed, 5s Timeout). Der externe Request läuft außerhalb des Formular-Row-Locks.
+6. Honeypot, Pflichtfelder und Feldtypen prüfen und Eingaben validieren/sanitisieren; Uploads nach MIME und Größe validieren.
+7. Eine neue Transaktion starten, Formular und Consent erneut sperren und prüfen und mit dem Preflight-Snapshot vergleichen. Bei zwischenzeitlicher Änderung mit `409 Conflict` abbrechen; weder Submission noch Rate-Zähler werden gespeichert.
+8. Submission- und Datei-IDs innerhalb der Transaktion reservieren. Payloads mit expliziter Crypto-Version, row-kontextgebundenem AES-256-GCM/AAD und MAC-authentisierten Headern verschlüsseln.
+9. Submission- und Dateizeilen vervollständigen und gemeinsam committen. Erst nach erfolgreichem Commit den consent-only Rate-Transient-Zähler aktualisieren. Dieser Zähler ist Best-Effort-Anti-Abuse, keine Authentisierung oder harte Kontingentgarantie; ein Fehler beim Zähler-Backend macht eine gespeicherte Einsendung nicht rückgängig.
+10. E-Mail-Benachrichtigung senden und `201 { success: true, message: "..." }` zurückgeben.
 
 #### `GET /forms/{id}/config` — Formular-Konfiguration (gecacht)
 
@@ -725,7 +720,7 @@ Das Frontend-Script (`form-handler.js`) ist **Vanilla JS, kein React** (< 5 KB g
 **Activation (`Activator::activate()`):**
 - 7 DB-Tabellen via `dbDelta()`
 - Custom Roles + Capabilities registrieren
-- KEK generieren und in wp-config.php schreiben (falls nicht vorhanden)
+- Kein automatisches Schreiben des KEK in `wp-config.php`; der Betreiber definiert `DSGVO_FORM_ENCRYPTION_KEY` selbst. Bei fehlendem Schlüssel zeigt das Plugin eine Einrichtungsmeldung und verschlüsselungsabhängige Vorgänge bleiben fail-closed.
 - Cron-Jobs schedulen
 - Upload-Verzeichnis + .htaccess anlegen
 
@@ -951,6 +946,7 @@ Der Workflow ergänzt den bisherigen Lesestatus um eine eigenständige Markierun
 - Die Zustandsänderung erfolgt genau einmal per bedingtem Update (`processed_by IS NULL AND processed_at IS NULL`) innerhalb einer Transaktion. Eine Teilbelegung ist inkonsistent und wird fail-closed abgewiesen. Wiederholte Aufrufe bewahren Erstbenutzer und Erstzeitpunkt und erzeugen kein weiteres Audit-Ereignis.
 - Vor dem Commit wird das Audit-Ereignis `processed` mit User-, Submission- und Formular-ID sowie demselben UTC-Zeitpunkt geschrieben. Dieses Ereignis speichert weder Inhalte noch IP-Adresse. Marker und Audit-Ereignis werden gemeinsam zurückgerollt, wenn Audit-Schreiben oder Commit fehlschlägt. Für diese Transaktion müssen sowohl Submission- als auch Audit-Tabelle nachweislich InnoDB verwenden; andernfalls wird die Aktion abgewiesen. Bestehendes Audit-Logging für `view` bleibt unverändert, einschließlich seiner bisherigen IP-Erfassung.
 - Admin- und Empfänger-Detailansichten zeigen Bearbeiter und lokal formatierten Zeitpunkt. Der Anzeigename wird escaped ausgegeben; bei nicht mehr vorhandenem Benutzerkonto dient die User-ID als neutraler Fallback.
+- Die gemeinsame Darstellung erfolgt durch `WpDsgvoForm\Submission\SubmissionProcessingMetadataRenderer` (`includes/Submission/SubmissionProcessingMetadataRenderer.php`); Zugriffsentscheidungen verbleiben in den aufrufenden Detailansichten.
 - Marker-User-ID und -Zeitpunkt werden nicht in die bestehenden Formulardaten-CSV/JSON-Exporte oder den Einsender-Datenexport aufgenommen. Sie werden mit der Einsendung durch deren vorhandene Lösch- und Aufbewahrungspfade entfernt. Audit-Ereignisse unterliegen der bestehenden Audit-Aufbewahrung.
 
 #### 7.7.1 Bestandsmigration
@@ -1059,8 +1055,6 @@ class CaptchaVerifier {
 
 ## 10. Spam-Schutz
 
-**Kein IP-basiertes Rate-Limiting** — nicht DSGVO-konform (auch gehashte IPs sind personenbezogene Daten, DPO-Finding).
-
 Spam-Schutz besteht aus drei Schichten:
 
 | Schicht | Mechanismus | Implementierung |
@@ -1068,6 +1062,8 @@ Spam-Schutz besteht aus drei Schichten:
 | 1 | CAPTCHA | Externer Service (konfigurierbar) |
 | 2 | WordPress Nonce | `wp_nonce_field('dsgvo_form_submit_' . $formId)` |
 | 3 | Honeypot-Feld | CSS `display:none`; Server prüft: muss leer sein |
+
+Zusätzlich gibt es eine **Best-Effort-Anti-Abuse-Drosselung** von standardmäßig fünf erfolgreich committeten Einsendungen pro formularbezogenem HMAC-Identifier. Sie ist keine Authentisierung, Autorisierung oder harte Sicherheits-/Verfügbarkeitsgarantie. Sie wird ausschließlich für `legal_basis = 'consent'` nach erfolgreicher Nonce-, Checkbox-, Locale- und Consent-Versionsprüfung eingesetzt. Vertragsformulare lösen keine IP-Auflösung aus und berühren keine Rate-Transienten. Der zweckgetrennte HMAC-SHA-256-Identifier wird aus Formular-ID und aufgelöster Client-IP mit einem separaten KEK-abgeleiteten Schlüssel gebildet. Dieser Identifier ist ein pseudonymes Datum; Roh-IP und User-Agent werden weder gespeichert noch protokolliert. Der Transient hat eine **logische TTL von 300 Sekunden ab erfolgreicher Zähleraktualisierung**; die physische Bereinigung kann abhängig vom Backend später erfolgen. Ein fehlgeschlagener Zähler-Schreibzugriff nach Submission-Commit macht die gespeicherte Einsendung nicht rückgängig. Diese technische Beschreibung ist keine pauschale Datenschutz- oder Rechtsfreigabe; DPO-/Legal-Bewertung und Transparenz bleiben gesondert erforderlich.
 
 ```html
 <!-- Honeypot (im SSR-Output) -->
@@ -1209,11 +1205,19 @@ wp_add_privacy_policy_content('DSGVO Formular', $text);  // Datenschutzseite
     "check-all": "npm run lint:js && npm run lint:css && npm run test:js"
   },
   "devDependencies": {
-    "@wordpress/scripts": "^30.0.0",
-    "@wordpress/i18n": "^5.0.0"
+    "@wordpress/scripts": "^37.3.0",
+    "@wordpress/i18n": "^5.0.0",
+    "@wordpress/theme": "^5.1.0",
+    "vite": "^8.0.0",
+    "vitest": "^5.1.1",
+    "@vitejs/plugin-react-swc": "^4.3.3",
+    "jsdom": "^26.1.0",
+    "@vitest/coverage-v8": "^5.1.1"
   }
 }
 ```
+
+Der Produktions-Build verwendet weiterhin das Webpack-Setup von `@wordpress/scripts`. `wp-scripts test-unit-js` führt die JavaScript-Unit-Tests mit Vitest 5 über Vite 8 und `vitest.config.mjs` aus.
 
 ```js
 // webpack.config.js
@@ -1348,14 +1352,14 @@ Server-seitig, Offset-basiert. 20 Submissions/Seite. Export > 50 als WP-Cron Bac
 
 | Entscheidung | Begründung | Expert-Input |
 |-------------|-----------|-------------|
-| Einzelner Key statt Envelope Encryption | Weniger Komplexität, gleicher Schutzgrad im WP-Kontext | Security-Expert |
+| Envelope Encryption mit KEK, Form-DEK und File-DEK | Getrennte Schlüssel für Installation, Formular und Datei | Implementiert in `KeyManager` und `EncryptionService` |
 | AES-256-GCM statt CBC | Authentifizierte Verschlüsselung, verhindert Padding-Oracle | Security-Expert |
-| iv+tag+ciphertext als ein Blob | Einfacheres Schema, keine mismatched IV/Daten | Security-Expert |
+| Submission-Ciphertext, IV und GCM-Tag in getrennten Spalten | Entspricht dem aktuellen Schema und EncryptionService | Implementiert |
 | WP-User-System statt eigenem Auth | Bewährt, sicher, keine eigene Session-Verwaltung | Auftraggeber + Security-Expert (UX-Expert-Vorschlag abgelehnt) |
 | `wp_dsgvo_form_reader` + `wp_dsgvo_form_supervisor` | Zwei-Rollen-Modell mit DSGVO-Safeguards | Auftraggeber + Security-Expert |
 | Separate Consent-Versions-Tabelle | Saubere Versionierung, FK aus Submissions, Locale-Dimension | DPO (Legal-Expert-JSON-Vorschlag abgelehnt) |
-| Kein IP-basiertes Rate-Limiting | Nicht DSGVO-konform (auch gehashte IPs) | DPO + Performance-Expert |
-| CAPTCHA + Nonce + Honeypot für Spam | DSGVO-konformer Spam-Schutz ohne personenbezogene Daten | Security-Expert + DPO |
+| Consent-only HMAC-Transient als Best-Effort-Rate-Limit | Nur nach gültiger Nonce und Einwilligung; Vertragsgrundlage berührt keine IP-/Transient-Daten; 300 Sekunden logische TTL; keine Roh-IP und keine harte Quoten-/Auth-Garantie | Architekturentscheidung; keine pauschale DPO-/Legal-Rechtsfreigabe |
+| CAPTCHA + Nonce + Honeypot für Spam | Spam-Schutzschichten ohne persistente Einsender-IP; getrennte consent-only HMAC-Drosselung ist pseudonymes Datum und separat bewertet | Security-Expert + DPO |
 | Server-Side Rendering für Block | SEO, kein React-Hydration, CAPTCHA einfacher | Performance-Expert |
 | Frontend Vanilla JS statt React | < 5 KB vs. 40+ KB, kein React-Overhead für statische Formulare | Performance-Expert |
 | Custom Tables statt Post Meta | Performance, Foreign Keys, strukturierte Daten | Performance-Expert |

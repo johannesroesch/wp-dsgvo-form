@@ -38,6 +38,7 @@ class SubmissionProcessingServiceTest extends TestCase {
 				return $query;
 			}
 		);
+		$this->wpdb->shouldReceive( 'get_var' )->byDefault()->andReturn( 'InnoDB' );
 		$GLOBALS['wpdb'] = $this->wpdb;
 
 		$this->access_control = Mockery::mock( AccessControl::class );
@@ -62,6 +63,10 @@ class SubmissionProcessingServiceTest extends TestCase {
 				'id'           => '42',
 				'form_id'      => '7',
 				'is_restricted' => '0',
+				'deletion_pending' => '0',
+				'form_deletion_pending' => '0',
+				'crypto_version' => '0',
+				'crypto_mac' => null,
 				'processed_by' => null,
 				'processed_at' => null,
 			),
@@ -78,26 +83,40 @@ class SubmissionProcessingServiceTest extends TestCase {
 	 *
 	 * @param string[] $capabilities Actor capabilities.
 	 * @param bool     $assigned     Whether a reader is assigned to the target form.
+	 * @param bool     $form_pending Whether the parent form is pending deletion.
 	 */
-	private function use_real_access_control( array $capabilities, bool $assigned = true ): void {
+	private function use_real_access_control( array $capabilities, bool $assigned = true, bool $form_pending = false ): void {
 		$this->access_control = new AccessControl();
 		Functions\when( 'user_can' )->alias(
 			static fn ( int $user_id, string $capability ): bool => 9 === $user_id && in_array( $capability, $capabilities, true )
 		);
-		$this->wpdb->shouldReceive( 'get_var' )->andReturnUsing(
+		$this->wpdb->shouldReceive( 'get_var' )->byDefault()->andReturnUsing(
 			static function ( string $sql ) use ( $assigned ) {
 				return match ( true ) {
 					str_contains( $sql, 'information_schema.TABLES' ) => 'InnoDB',
-					str_contains( $sql, 'SELECT form_id' ) => '7',
 					str_contains( $sql, 'dsgvo_form_recipients' ) => $assigned ? '1' : '0',
 					default => null,
 				};
 			}
 		);
+		$this->wpdb->shouldReceive( 'get_row' )
+			->with( Mockery::on( static fn ( string $sql ): bool => str_contains( $sql, 'submission_deletion_pending' ) ), ARRAY_A )
+			->byDefault()
+			->andReturn(
+				array(
+					'form_id'                     => '7',
+					'is_restricted'               => '0',
+					'submission_deletion_pending' => '0',
+					'form_deletion_pending'       => $form_pending ? '1' : '0',
+				)
+			);
 	}
 
 	private function expect_first_marker_write_and_audit(): void {
-		$this->wpdb->shouldReceive( 'get_row' )->once()->andReturnUsing(
+		$this->wpdb->shouldReceive( 'get_row' )
+			->once()
+			->with( Mockery::on( static fn ( string $sql ): bool => str_contains( $sql, 'FOR UPDATE' ) ), ARRAY_A )
+			->andReturnUsing(
 			function ( string $sql ): array {
 				$this->assertStringContainsString( 'FOR UPDATE', $sql );
 				return $this->make_row();
@@ -118,12 +137,9 @@ class SubmissionProcessingServiceTest extends TestCase {
 	 * @param array<string, mixed> $row Locked submission row.
 	 */
 	private function expect_engine_checks_and_row( array $row ): void {
-		$this->wpdb->shouldReceive( 'get_var' )
-			->twice()
-			->andReturn( 'InnoDB', 'InnoDB' );
 		$this->wpdb->shouldReceive( 'get_row' )
 			->once()
-			->with( Mockery::type( 'string' ), ARRAY_A )
+			->with( Mockery::on( static fn ( string $sql ): bool => str_contains( $sql, 'FOR UPDATE' ) ), ARRAY_A )
 			->andReturnUsing(
 				function ( string $sql ) use ( $row ): array {
 					$this->assertStringContainsString( 'FOR UPDATE', $sql );
@@ -257,11 +273,25 @@ class SubmissionProcessingServiceTest extends TestCase {
 	/**
 	 * @test
 	 */
-	public function test_restricted_submission_is_denied_and_rolled_back_without_audit(): void {
+	public function test_restriction_race_is_denied_and_rolled_back_without_audit(): void {
 		$this->use_real_access_control( array( 'dsgvo_form_view_submissions' ) );
-		$this->wpdb->shouldReceive( 'get_row' )->once()->andReturn( $this->make_row( array( 'is_restricted' => '1' ) ) );
+		$this->expect_engine_checks_and_row( $this->make_row( array( 'is_restricted' => '1' ) ) );
 		$this->wpdb->shouldReceive( 'query' )->once()->with( 'START TRANSACTION' )->andReturn( 1 );
 		$this->wpdb->shouldReceive( 'query' )->once()->with( 'ROLLBACK' )->andReturn( 1 );
+		$this->audit_logger->shouldNotReceive( 'log_without_ip' );
+
+		$this->expectException( SubmissionProcessingException::class );
+		$this->service()->mark_processed( 42, 9 );
+	}
+
+	/**
+	 * @test
+	 * Parent-form pending state denies processing before transaction, audit, or marker mutation.
+	 */
+	public function test_parent_pending_form_denies_processing_before_transaction(): void {
+		$this->use_real_access_control( array( 'dsgvo_form_view_submissions' ), true, true );
+		$this->wpdb->shouldNotReceive( 'query' );
+		$this->audit_logger->shouldNotReceive( 'log_without_ip' );
 
 		$this->expectException( SubmissionProcessingException::class );
 		$this->service()->mark_processed( 42, 9 );

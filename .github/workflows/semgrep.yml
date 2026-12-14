@@ -11,8 +11,12 @@ jobs:
     name: Semgrep (WordPress + PHP Security)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
     container:
-      image: semgrep/semgrep
+      image: semgrep/semgrep@sha256:6b9720fe4840fd9469f9189ce61a8cfa5ff6200c786e7ef5a822c3ec58f880c8 # OCI index verified from successful main CI (2026-12-11; linux/amd64, linux/arm64)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - run: semgrep scan --config p/wordpress --config p/php --error

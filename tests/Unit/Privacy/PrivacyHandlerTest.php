@@ -16,6 +16,7 @@ use WpDsgvoForm\Privacy\PrivacyHandler;
 use WpDsgvoForm\Encryption\EncryptionService;
 use WpDsgvoForm\Api\SubmissionDeleter;
 use WpDsgvoForm\Audit\AuditLogger;
+use WpDsgvoForm\Audit\AuditException;
 use WpDsgvoForm\Tests\TestCase;
 use Brain\Monkey\Functions;
 use Brain\Monkey\Filters;
@@ -28,7 +29,7 @@ use Mockery;
  * - register() hooks exporter and eraser filters
  * - register_exporter() / register_eraser() add correct callbacks
  * - export_personal_data() — HMAC hash lookup, decryption, batch pagination, metadata fields
- * - export_personal_data() — decrypt_submission_safe() error handling
+ * - export_personal_data() — versioned decryption failures abort without partial data
  * - erase_personal_data() — Art. 18 is_restricted guard, SubmissionDeleter, audit logging
  * - erase_personal_data() — batch pagination, failure handling
  */
@@ -56,6 +57,7 @@ class PrivacyHandlerTest extends TestCase {
 		// Mock wpdb for static model methods.
 		$this->wpdb         = Mockery::mock( 'wpdb' );
 		$this->wpdb->prefix = 'wp_';
+		$this->wpdb->last_error = '';
 		$GLOBALS['wpdb']    = $this->wpdb;
 
 		// Stub i18n and WP utility functions.
@@ -64,6 +66,7 @@ class PrivacyHandlerTest extends TestCase {
 		Functions\when( 'wp_json_encode' )->alias( 'json_encode' );
 		Functions\when( 'get_transient' )->justReturn( false );
 		Functions\when( 'set_transient' )->justReturn( true );
+		Functions\when( 'get_current_user_id' )->justReturn( 1 );
 	}
 
 	protected function tearDown(): void {
@@ -153,7 +156,7 @@ class PrivacyHandlerTest extends TestCase {
 			->with( 'test@example.com' )
 			->andReturn( 'hmac_hash_abc' );
 
-		$this->mock_submission_query( 'hmac_hash_abc', [] );
+		$this->mock_export_submission_query( 'hmac_hash_abc', [] );
 
 		$result = $this->handler->export_personal_data( 'test@example.com', 1 );
 
@@ -169,14 +172,28 @@ class PrivacyHandlerTest extends TestCase {
 		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )
 			->andReturn( 'hash_abc' );
 
-		$this->mock_submission_query( 'hash_abc', [
+		$this->mock_export_submission_query( 'hash_abc', [
 			$this->make_submission_row( 1, 10, '2026-04-20 10:00:00' ),
 		] );
 
 		$this->mock_form_query( 10, $this->make_form_row( 10, 'Kontaktformular' ) );
 
-		$this->encryption->shouldReceive( 'decrypt_submission' )
+		$this->encryption->shouldReceive( 'decrypt_submission_versioned' )
 			->once()
+			->with(
+				'enc_data_1',
+				'iv_data_1',
+				'tag_data_1',
+				'enc_dek_data',
+				'iv_data',
+				10,
+				1,
+				1,
+				1,
+				'form-mac-10',
+				'submission-mac-1',
+				null
+			)
 			->andReturn( [ 'name' => 'Max Mustermann', 'email' => 'test@example.com' ] );
 
 		$result = $this->handler->export_personal_data( 'test@example.com', 1 );
@@ -184,7 +201,7 @@ class PrivacyHandlerTest extends TestCase {
 		$this->assertCount( 1, $result['data'] );
 		$item = $result['data'][0];
 
-		$this->assertSame( 'wp-dsgvo-form-submissions', $item['group_id'] );
+		$this->assertSame( 'wp-dsgvo-form-submissions', $item['group_id'], json_encode( $result['data'] ) );
 		$this->assertSame( 'submission-1', $item['item_id'] );
 
 		$field_names = array_column( $item['data'], 'name' );
@@ -200,13 +217,13 @@ class PrivacyHandlerTest extends TestCase {
 		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )
 			->andReturn( 'hash_abc' );
 
-		$this->mock_submission_query( 'hash_abc', [
+		$this->mock_export_submission_query( 'hash_abc', [
 			$this->make_submission_row( 1, 10, '2026-04-20 10:00:00' ),
 		] );
 
 		$this->mock_form_query( 10, $this->make_form_row( 10, 'Kontaktformular' ) );
 
-		$this->encryption->shouldReceive( 'decrypt_submission' )
+		$this->encryption->shouldReceive( 'decrypt_submission_versioned' )
 			->andReturn( [ 'name' => 'Test' ] );
 
 		$result = $this->handler->export_personal_data( 'test@example.com', 1 );
@@ -226,11 +243,11 @@ class PrivacyHandlerTest extends TestCase {
 
 		$row = $this->make_submission_row( 1, 10, '2026-04-20 10:00:00' );
 		$row['consent_timestamp'] = '2026-04-20 09:59:00';
-		$this->mock_submission_query( 'hash_abc', [ $row ] );
+		$this->mock_export_submission_query( 'hash_abc', [ $row ] );
 
 		$this->mock_form_query( 10, $this->make_form_row( 10, 'Kontaktformular' ) );
 
-		$this->encryption->shouldReceive( 'decrypt_submission' )
+		$this->encryption->shouldReceive( 'decrypt_submission_versioned' )
 			->andReturn( [ 'name' => 'Test' ] );
 
 		$result = $this->handler->export_personal_data( 'test@example.com', 1 );
@@ -247,13 +264,13 @@ class PrivacyHandlerTest extends TestCase {
 		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )
 			->andReturn( 'hash_abc' );
 
-		$this->mock_submission_query( 'hash_abc', [
+		$this->mock_export_submission_query( 'hash_abc', [
 			$this->make_submission_row( 1, 10, '2026-04-20 10:00:00' ),
 		] );
 
 		$this->mock_form_query( 10, $this->make_form_row( 10, 'Kontaktformular' ) );
 
-		$this->encryption->shouldReceive( 'decrypt_submission' )
+		$this->encryption->shouldReceive( 'decrypt_submission_versioned' )
 			->andReturn( [ 'name' => 'Test' ] );
 
 		$result = $this->handler->export_personal_data( 'test@example.com', 1 );
@@ -270,41 +287,45 @@ class PrivacyHandlerTest extends TestCase {
 		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )
 			->andReturn( 'hash_abc' );
 
-		$this->mock_submission_query( 'hash_abc', [
-			$this->make_submission_row( 1, 999, '2026-04-20 10:00:00' ),
-		] );
+		$this->mock_export_submission_query(
+			'hash_abc',
+			array( $this->make_submission_row( 1, 999, '2026-04-20 10:00:00' ) ),
+			array( 1 => array( array( 'form_id' => 999, 'is_restricted' => false, 'deletion_pending' => false ) ) )
+		);
 
 		$this->mock_form_query( 999, null );
 
 		$result = $this->handler->export_personal_data( 'test@example.com', 1 );
 
-		$this->assertSame( [], $result['data'] );
+		$this->assertSame( 'wp-dsgvo-form-export-status', $result['data'][0]['group_id'] );
+		$this->assertSame( 'wp-dsgvo-form-export-error', $result['data'][0]['item_id'] );
+		$this->assertStringNotContainsString( 'Kontaktformular', json_encode( $result['data'] ) );
 		$this->assertTrue( $result['done'] );
 	}
 
 	/**
 	 * @test
-	 * decrypt_submission_safe() returns placeholder on decryption failure.
+	 * A row decryption error aborts the complete batch without partial personal data.
 	 */
-	public function test_export_returns_placeholder_on_decryption_failure(): void {
+	public function test_export_aborts_without_partial_data_on_decryption_failure(): void {
 		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )
 			->andReturn( 'hash_abc' );
 
-		$this->mock_submission_query( 'hash_abc', [
+		$this->mock_export_submission_query( 'hash_abc', [
 			$this->make_submission_row( 1, 10, '2026-04-20 10:00:00' ),
 		] );
 
 		$this->mock_form_query( 10, $this->make_form_row( 10, 'Kontaktformular' ) );
 
-		$this->encryption->shouldReceive( 'decrypt_submission' )
+		$this->encryption->shouldReceive( 'decrypt_submission_versioned' )
 			->once()
 			->andThrow( new \RuntimeException( 'KEK rotation' ) );
 
 		$result = $this->handler->export_personal_data( 'test@example.com', 1 );
 
-		$this->assertCount( 1, $result['data'] );
-		$field_names = array_column( $result['data'][0]['data'], 'name' );
-		$this->assertContains( 'Hinweis', $field_names );
+		$this->assertSame( 'wp-dsgvo-form-export-status', $result['data'][0]['group_id'] );
+		$this->assertSame( 'wp-dsgvo-form-export-error', $result['data'][0]['item_id'] );
+		$this->assertStringNotContainsString( 'submission-1', json_encode( $result['data'] ) );
 	}
 
 	/**
@@ -315,13 +336,13 @@ class PrivacyHandlerTest extends TestCase {
 		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )
 			->andReturn( 'hash_abc' );
 
-		$this->mock_submission_query( 'hash_abc', [
+		$this->mock_export_submission_query( 'hash_abc', [
 			$this->make_submission_row( 1, 10, '2026-04-20 10:00:00' ),
 		] );
 
 		$this->mock_form_query( 10, $this->make_form_row( 10, 'Kontaktformular' ) );
 
-		$this->encryption->shouldReceive( 'decrypt_submission' )
+		$this->encryption->shouldReceive( 'decrypt_submission_versioned' )
 			->andReturn( [
 				'name'    => 'Max',
 				'options' => [ 'a', 'b' ],
@@ -351,10 +372,10 @@ class PrivacyHandlerTest extends TestCase {
 		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )
 			->andReturn( 'hash_abc' );
 
-		$this->mock_submission_query( 'hash_abc', $rows );
+		$this->mock_export_submission_query( 'hash_abc', $rows );
 		$this->mock_form_query( 10, $this->make_form_row( 10, 'Kontaktformular' ) );
 
-		$this->encryption->shouldReceive( 'decrypt_submission' )
+		$this->encryption->shouldReceive( 'decrypt_submission_versioned' )
 			->andReturn( [ 'name' => 'Test' ] );
 
 		$result = $this->handler->export_personal_data( 'test@example.com', 1 );
@@ -376,10 +397,10 @@ class PrivacyHandlerTest extends TestCase {
 		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )
 			->andReturn( 'hash_abc' );
 
-		$this->mock_submission_query( 'hash_abc', $rows );
+		$this->mock_export_submission_query( 'hash_abc', $rows, array(), 2 );
 		$this->mock_form_query( 10, $this->make_form_row( 10, 'Kontaktformular' ) );
 
-		$this->encryption->shouldReceive( 'decrypt_submission' )
+		$this->encryption->shouldReceive( 'decrypt_submission_versioned' )
 			->andReturn( [ 'name' => 'Test' ] );
 
 		$result = $this->handler->export_personal_data( 'test@example.com', 2 );
@@ -396,12 +417,159 @@ class PrivacyHandlerTest extends TestCase {
 		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )
 			->andReturn( 'hash_abc' );
 
-		$this->mock_submission_query( 'hash_abc', [] );
+		$this->mock_export_submission_query( 'hash_abc', [] );
 
 		$result = $this->handler->export_personal_data( 'test@example.com', 1 );
 
 		$this->assertSame( [], $result['data'] );
 		$this->assertTrue( $result['done'] );
+	}
+
+	/**
+	 * @test
+	 * A failure auditing a later export row prevents every row from being decrypted or returned.
+	 */
+	public function test_export_returns_only_neutral_status_when_second_audit_fails(): void {
+		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )
+			->once()
+			->andReturn( 'hash_abc' );
+
+		$rows = [
+			$this->make_submission_row( 1, 10, '2026-04-20 10:00:00' ),
+			$this->make_submission_row( 2, 11, '2026-04-20 11:00:00' ),
+		];
+		$this->mock_export_submission_query(
+			'hash_abc',
+			$rows,
+			array(
+				1 => array( array( 'form_id' => 10, 'is_restricted' => false, 'deletion_pending' => false ) ),
+				2 => array( array( 'form_id' => 11, 'is_restricted' => false, 'deletion_pending' => false ) ),
+			)
+		);
+		$this->mock_form_query( 10, $this->make_form_row( 10, 'Private Form One' ) );
+		$this->mock_form_query( 11, $this->make_form_row( 11, 'Private Form Two' ) );
+		Functions\when( 'get_current_user_id' )->justReturn( 7 );
+
+		$audit_calls = 0;
+		$this->audit_logger->shouldReceive( 'require_log' )
+			->twice()
+			->andReturnUsing(
+				static function () use ( &$audit_calls ): void {
+					++$audit_calls;
+					if ( 2 === $audit_calls ) {
+						throw new AuditException( 'audit unavailable' );
+					}
+				}
+			);
+		$this->encryption->shouldNotReceive( 'decrypt_submission_versioned' );
+
+		$result = $this->handler->export_personal_data( 'private@example.test', 1 );
+
+		$this->assertSame( 2, $audit_calls );
+		$this->assertTrue( $result['done'] );
+		$this->assertCount( 1, $result['data'] );
+		$this->assertSame( 'wp-dsgvo-form-export-status', $result['data'][0]['group_id'] );
+		$this->assertSame( 'wp-dsgvo-form-export-error', $result['data'][0]['item_id'] );
+		$this->assertStringNotContainsString( 'Private Form', json_encode( $result['data'] ) );
+		$this->assertStringNotContainsString( 'private@example.test', json_encode( $result['data'] ) );
+	}
+
+	/**
+	 * @test
+	 * Status is revalidated after mandatory auditing; pending deletion aborts before the first decrypt.
+	 */
+	public function test_export_rechecks_pending_state_after_audit_before_decryption(): void {
+		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )->once()->andReturn( 'hash_abc' );
+		$row = $this->make_submission_row( 1, 10, '2026-04-20 10:00:00' );
+		$this->mock_export_submission_query(
+			'hash_abc',
+			array( $row ),
+			array(
+				1 => array(
+					array( 'form_id' => 10, 'is_restricted' => false, 'deletion_pending' => false ),
+					array( 'form_id' => 10, 'is_restricted' => false, 'deletion_pending' => true ),
+				),
+			)
+		);
+		$this->mock_form_query( 10, $this->make_form_row( 10, 'Private Form' ) );
+		Functions\when( 'get_current_user_id' )->justReturn( 7 );
+		$this->audit_logger->shouldReceive( 'require_log' )->once()->with( 7, 'privacy_export', 1, 10 )->andReturnNull();
+		$this->encryption->shouldNotReceive( 'decrypt_submission_versioned' );
+
+		$result = $this->handler->export_personal_data( 'private@example.test', 1 );
+
+		$this->assertTrue( $result['done'] );
+		$this->assertSame( 'wp-dsgvo-form-export-status', $result['data'][0]['group_id'] );
+		$this->assertStringNotContainsString( 'Private Form', json_encode( $result['data'] ) );
+		$this->assertStringNotContainsString( 'private@example.test', json_encode( $result['data'] ) );
+	}
+
+	/**
+	 * @test
+	 * A restriction raised after audit is revalidated and cannot leak a partial personal-data batch.
+	 */
+	public function test_export_rechecks_restriction_after_audit_before_decryption(): void {
+		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )->once()->andReturn( 'hash_abc' );
+		$row = $this->make_submission_row( 1, 10, '2026-04-20 10:00:00' );
+		$this->mock_export_submission_query(
+			'hash_abc',
+			array( $row ),
+			array(
+				1 => array(
+					array( 'form_id' => 10, 'is_restricted' => false, 'deletion_pending' => false ),
+					array( 'form_id' => 10, 'is_restricted' => true, 'deletion_pending' => false ),
+				),
+			)
+		);
+		$this->mock_form_query( 10, $this->make_form_row( 10, 'Private Form' ) );
+		Functions\when( 'get_current_user_id' )->justReturn( 7 );
+		$this->audit_logger->shouldReceive( 'require_log' )->once()->with( 7, 'privacy_export', 1, 10 )->andReturnNull();
+		$this->encryption->shouldNotReceive( 'decrypt_submission_versioned' );
+
+		$result = $this->handler->export_personal_data( 'private@example.test', 1 );
+
+		$this->assertTrue( $result['done'] );
+		$this->assertSame( 'wp-dsgvo-form-export-status', $result['data'][0]['group_id'] );
+		$this->assertStringNotContainsString( 'Private Form', json_encode( $result['data'] ) );
+		$this->assertStringNotContainsString( 'private@example.test', json_encode( $result['data'] ) );
+	}
+
+	/**
+	 * @test
+	 * A MAC/decryption failure in the second row returns no data from the first row either.
+	 */
+	public function test_export_returns_no_partial_data_when_second_versioned_decrypt_fails(): void {
+		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )->once()->andReturn( 'hash_abc' );
+		$rows = array(
+			$this->make_submission_row( 1, 10, '2026-04-20 10:00:00' ),
+			$this->make_submission_row( 2, 11, '2026-04-20 11:00:00' ),
+		);
+		$this->mock_export_submission_query( 'hash_abc', $rows );
+		$this->mock_form_query( 10, $this->make_form_row( 10, 'Private Form One' ) );
+		$this->mock_form_query( 11, $this->make_form_row( 11, 'Private Form Two' ) );
+		$decrypt_calls = array();
+		$this->encryption->shouldReceive( 'decrypt_submission_versioned' )
+			->twice()
+			->andReturnUsing(
+				static function ( ...$arguments ) use ( &$decrypt_calls ): array {
+					$decrypt_calls[] = $arguments;
+					if ( 1 === count( $decrypt_calls ) ) {
+						return array( 'name' => 'First-row private data' );
+					}
+					throw new \RuntimeException( 'submission MAC verification failed' );
+				}
+			);
+
+		$result = $this->handler->export_personal_data( 'private@example.test', 1 );
+
+		$this->assertTrue( $result['done'] );
+		$this->assertCount( 2, $decrypt_calls );
+		$this->assertSame( array( 'enc_data_1', 'iv_data_1', 'tag_data_1', 'enc_dek_data', 'iv_data', 10, 1, 1, 1, 'form-mac-10', 'submission-mac-1', null ), $decrypt_calls[0] );
+		$this->assertSame( array( 'enc_data_2', 'iv_data_2', 'tag_data_2', 'enc_dek_data', 'iv_data', 11, 2, 1, 1, 'form-mac-11', 'submission-mac-2', null ), $decrypt_calls[1] );
+		$this->assertSame( 'wp-dsgvo-form-export-status', $result['data'][0]['group_id'] );
+		$this->assertStringNotContainsString( 'First-row private data', json_encode( $result['data'] ) );
+		$this->assertStringNotContainsString( 'Private Form', json_encode( $result['data'] ) );
+		$this->assertStringNotContainsString( 'private@example.test', json_encode( $result['data'] ) );
 	}
 
 	// ──────────────────────────────────────────────
@@ -418,7 +586,7 @@ class PrivacyHandlerTest extends TestCase {
 			->with( 'test@example.com' )
 			->andReturn( 'hmac_hash_abc' );
 
-		$this->mock_submission_query( 'hmac_hash_abc', [] );
+		$this->mock_submission_query( 'hmac_hash_abc', [], true );
 
 		$result = $this->handler->erase_personal_data( 'test@example.com', 1 );
 
@@ -437,7 +605,7 @@ class PrivacyHandlerTest extends TestCase {
 
 		$this->mock_submission_query( 'hash_abc', [
 			$this->make_submission_row( 42, 10, '2026-04-20 10:00:00' ),
-		] );
+		], true );
 
 		Functions\when( 'get_current_user_id' )->justReturn( 1 );
 
@@ -446,10 +614,10 @@ class PrivacyHandlerTest extends TestCase {
 			->with( 42 )
 			->andReturn( true );
 
-		$this->audit_logger->shouldReceive( 'log' )
+		$this->audit_logger->shouldReceive( 'require_log' )
 			->once()
-			->with( 1, 'delete', 42, 10, 'Privacy erasure request initiated (Art. 17 DSGVO)' )
-			->andReturn( true );
+			->with( 1, 'privacy_erase', 42, 10 )
+			->andReturnNull();
 
 		$result = $this->handler->erase_personal_data( 'test@example.com', 1 );
 
@@ -470,11 +638,11 @@ class PrivacyHandlerTest extends TestCase {
 
 		$row = $this->make_submission_row( 42, 10, '2026-04-20 10:00:00' );
 		$row['is_restricted'] = '1';
-		$this->mock_submission_query( 'hash_abc', [ $row ] );
+		$this->mock_submission_query( 'hash_abc', [ $row ], true );
 
 		// SubmissionDeleter should NOT be called.
 		$this->deleter->shouldNotReceive( 'delete' );
-		$this->audit_logger->shouldNotReceive( 'log' );
+		$this->audit_logger->shouldReceive( 'require_log' )->once()->with( 1, 'privacy_erase', 42, 10 )->andReturnNull();
 
 		$result = $this->handler->erase_personal_data( 'test@example.com', 1 );
 
@@ -498,20 +666,22 @@ class PrivacyHandlerTest extends TestCase {
 		$row_restricted['is_restricted'] = '1';
 		$row_normal2    = $this->make_submission_row( 3, 10, '2026-04-20 10:00:00' );
 
-		$this->mock_submission_query( 'hash_abc', [ $row_normal, $row_restricted, $row_normal2 ] );
+		$this->mock_submission_query( 'hash_abc', [ $row_normal, $row_restricted, $row_normal2 ], true );
 
 		Functions\when( 'get_current_user_id' )->justReturn( 1 );
 
 		$this->deleter->shouldReceive( 'delete' )->with( 1 )->once()->andReturn( true );
 		$this->deleter->shouldReceive( 'delete' )->with( 3 )->once()->andReturn( true );
 
-		$this->audit_logger->shouldReceive( 'log' )->twice()->andReturn( true );
+		$this->audit_logger->shouldReceive( 'require_log' )->times( 3 )->andReturnNull();
 
 		$result = $this->handler->erase_personal_data( 'test@example.com', 1 );
 
 		$this->assertSame( 2, $result['items_removed'] );
 		$this->assertTrue( $result['items_retained'] );
 		$this->assertCount( 1, $result['messages'] );
+		$this->assertStringContainsString( '#2', $result['messages'][0] );
+		$this->assertStringContainsString( 'Art. 18', $result['messages'][0] );
 	}
 
 	/**
@@ -524,7 +694,7 @@ class PrivacyHandlerTest extends TestCase {
 
 		$this->mock_submission_query( 'hash_abc', [
 			$this->make_submission_row( 42, 10, '2026-04-20 10:00:00' ),
-		] );
+		], true );
 
 		Functions\when( 'get_current_user_id' )->justReturn( 1 );
 
@@ -534,16 +704,17 @@ class PrivacyHandlerTest extends TestCase {
 			->andReturn( false );
 
 		// DPO-SOLL-F01: Audit log is written BEFORE deletion — even if delete fails.
-		$this->audit_logger->shouldReceive( 'log' )
+		$this->audit_logger->shouldReceive( 'require_log' )
 			->once()
-			->andReturn( true );
+			->andReturnNull();
 
 		$result = $this->handler->erase_personal_data( 'test@example.com', 1 );
 
 		$this->assertSame( 0, $result['items_removed'] );
 		$this->assertTrue( $result['items_retained'] );
 		$this->assertCount( 1, $result['messages'] );
-		$this->assertStringContainsString( '#42', $result['messages'][0] );
+		$this->assertStringContainsString( 'Eine Einsendung konnte nicht gelöscht werden.', $result['messages'][0] );
+		$this->assertStringNotContainsString( '#42', $result['messages'][0] );
 	}
 
 	/**
@@ -559,12 +730,12 @@ class PrivacyHandlerTest extends TestCase {
 		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )
 			->andReturn( 'hash_abc' );
 
-		$this->mock_submission_query( 'hash_abc', $rows );
+		$this->mock_submission_query( 'hash_abc', $rows, true );
 
 		Functions\when( 'get_current_user_id' )->justReturn( 1 );
 
 		$this->deleter->shouldReceive( 'delete' )->andReturn( true );
-		$this->audit_logger->shouldReceive( 'log' )->andReturn( true );
+		$this->audit_logger->shouldReceive( 'require_log' )->times( 20 )->andReturnNull();
 
 		$result = $this->handler->erase_personal_data( 'test@example.com', 1 );
 
@@ -581,7 +752,7 @@ class PrivacyHandlerTest extends TestCase {
 		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )
 			->andReturn( 'hash_abc' );
 
-		$this->mock_submission_query( 'hash_abc', [] );
+		$this->mock_submission_query( 'hash_abc', [], true );
 
 		$result = $this->handler->erase_personal_data( 'test@example.com', 1 );
 
@@ -601,17 +772,17 @@ class PrivacyHandlerTest extends TestCase {
 
 		$this->mock_submission_query( 'hash_abc', [
 			$this->make_submission_row( 42, 10, '2026-04-20 10:00:00' ),
-		] );
+		], true );
 
 		Functions\when( 'get_current_user_id' )->justReturn( 1 );
 
 		$this->deleter->shouldReceive( 'delete' )->andReturn( true );
 
 		// Audit logger should log the deletion, never delete existing entries.
-		$this->audit_logger->shouldReceive( 'log' )
+		$this->audit_logger->shouldReceive( 'require_log' )
 			->once()
-			->with( 1, 'delete', 42, 10, \Mockery::type( 'string' ) )
-			->andReturn( true );
+			->with( 1, 'privacy_erase', 42, 10 )
+			->andReturnNull();
 
 		// These destructive audit methods should NEVER be called by the eraser.
 		$this->audit_logger->shouldNotReceive( 'cleanup_old_entries' );
@@ -628,7 +799,7 @@ class PrivacyHandlerTest extends TestCase {
 		$this->encryption->shouldReceive( 'calculate_email_lookup_hash' )
 			->andReturn( 'hash_abc' );
 
-		$this->mock_submission_query_with_files(
+		$this->mock_export_submission_query_with_files(
 			'hash_abc',
 			[ $this->make_submission_row( 1, 10, '2026-04-20 10:00:00' ) ],
 			[
@@ -644,7 +815,7 @@ class PrivacyHandlerTest extends TestCase {
 
 		$this->mock_form_query( 10, $this->make_form_row( 10, 'Kontaktformular' ) );
 
-		$this->encryption->shouldReceive( 'decrypt_submission' )
+		$this->encryption->shouldReceive( 'decrypt_submission_versioned' )
 			->andReturn( [ 'name' => 'Test' ] );
 
 		Functions\when( 'size_format' )->alias(
@@ -714,6 +885,90 @@ class PrivacyHandlerTest extends TestCase {
 	// ──────────────────────────────────────────────
 
 	/**
+	 * Mocks the shared submission lookup plus access-state and required audit calls for exports.
+	 * Kept separate from erasure fixtures because export preflights and audits the whole batch.
+	 *
+	 * @param string  $expected_hash Lookup hash.
+	 * @param array[] $rows          Submission rows.
+	 */
+	private function mock_export_submission_query( string $expected_hash, array $rows, array $access_state_sequences = array(), int $page = 1 ): void {
+		$rows = $this->with_versioned_crypto_metadata( $rows );
+		$this->mock_submission_query( $expected_hash, $rows );
+		$batch_rows = array_slice( $rows, max( 0, ( $page - 1 ) * 20 ), 20 );
+		$this->mock_export_access_states( $batch_rows, $access_state_sequences );
+		Functions\when( 'get_current_user_id' )->justReturn( 1 );
+		$this->audit_logger->shouldReceive( 'require_log' )->byDefault()->andReturnNull();
+	}
+
+	/**
+	 * Mocks the shared submission lookup plus access-state and required audit calls for exports with files.
+	 *
+	 * @param string  $expected_hash Lookup hash.
+	 * @param array[] $rows          Submission rows.
+	 * @param array   $files_by_id   File metadata indexed by submission ID.
+	 */
+	private function mock_export_submission_query_with_files( string $expected_hash, array $rows, array $files_by_id ): void {
+		$rows = $this->with_versioned_crypto_metadata( $rows );
+		$this->mock_submission_query_with_files( $expected_hash, $rows, $files_by_id );
+		$this->mock_export_access_states( $rows );
+		Functions\when( 'get_current_user_id' )->justReturn( 1 );
+		$this->audit_logger->shouldReceive( 'require_log' )->byDefault()->andReturnNull();
+	}
+
+	/**
+	 * Gives export-only fixtures explicit versioned crypto metadata; no legacy decrypt fallback is modeled.
+	 *
+	 * @param array[] $rows Submission rows.
+	 * @return array[] Versioned submission rows.
+	 */
+	private function with_versioned_crypto_metadata( array $rows ): array {
+		foreach ( $rows as &$row ) {
+			$row['crypto_version'] = '1';
+			$row['crypto_mac']     = 'submission-mac-' . $row['id'];
+		}
+		unset( $row );
+		return $rows;
+	}
+
+	/**
+	 * Sets access-control status rows without exposing encrypted payloads.
+	 *
+	 * @param array[] $rows Submission rows.
+	 */
+	private function mock_export_access_states( array $rows, array $access_state_sequences = array() ): void {
+		$this->wpdb->last_error = '';
+		foreach ( $rows as $row ) {
+			$id          = (int) $row['id'];
+			$access_sql  = 'ACCESS_STATE_' . $id;
+			$default_state = array(
+				'form_id'          => $row['form_id'],
+				'is_restricted'    => $row['is_restricted'] ?? '0',
+				'deletion_pending' => $row['deletion_pending'] ?? '0',
+			);
+			$sequence = $access_state_sequences[ $id ] ?? array( $default_state, $default_state );
+			$sequence = array_map(
+				static fn ( array $state ): array => array(
+					'form_id'                     => $state['form_id'],
+					'is_restricted'               => $state['is_restricted'] ?? false,
+					'submission_deletion_pending' => $state['submission_deletion_pending'] ?? $state['deletion_pending'] ?? false,
+					'form_deletion_pending'       => $state['form_deletion_pending'] ?? false,
+				),
+				$sequence
+			);
+			$this->wpdb->shouldReceive( 'prepare' )
+				->with(
+					\Mockery::on( static fn ( $sql ): bool => str_contains( $sql, 'submission_deletion_pending' ) ),
+					$id
+				)
+				->andReturn( $access_sql );
+			$this->wpdb->shouldReceive( 'get_row' )
+				->with( $access_sql, 'ARRAY_A' )
+				->times( count( $sequence ) )
+				->andReturn( ...$sequence );
+		}
+	}
+
+	/**
 	 * Creates a submission row array (as returned by $wpdb->get_results).
 	 */
 	private function make_submission_row( int $id, int $form_id, string $submitted_at ): array {
@@ -752,6 +1007,9 @@ class PrivacyHandlerTest extends TestCase {
 			'retention_days'  => '90',
 			'encrypted_dek'   => 'enc_dek_data',
 			'dek_iv'          => 'iv_data',
+			'deletion_pending' => '0',
+			'crypto_version'  => '0',
+			'crypto_mac'      => null,
 			'legal_basis'     => 'consent',
 			'purpose'         => 'Kontaktanfrage',
 			'consent_text'    => 'Ich stimme zu',
@@ -768,7 +1026,7 @@ class PrivacyHandlerTest extends TestCase {
 	 * @param string  $expected_hash The expected HMAC hash.
 	 * @param array[] $rows          All submission row arrays (pagination is simulated in-memory).
 	 */
-	private function mock_submission_query( string $expected_hash, array $rows ): void {
+	private function mock_submission_query( string $expected_hash, array $rows, bool $include_access_states = false ): void {
 		// count_by_email_lookup_hash: prepare(SQL, hash) → get_var.
 		$this->wpdb->shouldReceive( 'prepare' )
 			->with(
@@ -810,6 +1068,29 @@ class PrivacyHandlerTest extends TestCase {
 					return $slice ?: null;
 				}
 			);
+
+		if ( $include_access_states ) {
+			foreach ( $rows as $row ) {
+				$id         = (int) $row['id'];
+				$access_sql = 'ERASURE_ACCESS_STATE_' . $id;
+				$this->wpdb->shouldReceive( 'prepare' )
+					->with(
+						\Mockery::on( static fn ( $sql ): bool => str_contains( $sql, 'submission_deletion_pending' ) ),
+						$id
+					)
+					->andReturn( $access_sql );
+				$this->wpdb->shouldReceive( 'get_row' )
+					->with( $access_sql, 'ARRAY_A' )
+					->andReturn(
+						array(
+							'form_id'                     => $row['form_id'],
+							'is_restricted'               => $row['is_restricted'] ?? '0',
+							'submission_deletion_pending' => $row['deletion_pending'] ?? '0',
+							'form_deletion_pending'       => $row['form_deletion_pending'] ?? '0',
+						)
+					);
+			}
+		}
 
 		// get_file_metadata: prepare(SQL, submission_id) → get_results.
 		$this->wpdb->shouldReceive( 'prepare' )
@@ -907,6 +1188,10 @@ class PrivacyHandlerTest extends TestCase {
 	 * @param array|null $form_row Form row array or null for not found.
 	 */
 	private function mock_form_query( int $form_id, ?array $form_row ): void {
+		if ( null !== $form_row ) {
+			$form_row['crypto_version'] = '1';
+			$form_row['crypto_mac']     = 'form-mac-' . $form_id;
+		}
 		$this->wpdb->shouldReceive( 'prepare' )
 			->with(
 				\Mockery::on( fn( $sql ) => str_contains( $sql, 'dsgvo_forms' ) ),
@@ -916,7 +1201,7 @@ class PrivacyHandlerTest extends TestCase {
 
 		$this->wpdb->shouldReceive( 'get_row' )
 			->with(
-				\Mockery::on( fn( $sql ) => str_contains( $sql, 'dsgvo_forms' ) ),
+				\Mockery::on( fn( $sql ) => str_contains( $sql, 'dsgvo_forms' ) && str_contains( $sql, 'id = ' . $form_id ) ),
 				'ARRAY_A'
 			)
 			->andReturn( $form_row );

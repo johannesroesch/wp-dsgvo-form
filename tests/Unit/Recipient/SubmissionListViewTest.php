@@ -11,6 +11,7 @@ namespace WpDsgvoForm\Tests\Unit\Recipient;
 
 use WpDsgvoForm\Auth\AccessControl;
 use WpDsgvoForm\Audit\AuditLogger;
+use WpDsgvoForm\Audit\AuditException;
 use WpDsgvoForm\Models\Form;
 use WpDsgvoForm\Models\Submission;
 use WpDsgvoForm\Recipient\SubmissionListView;
@@ -34,7 +35,7 @@ class SubmissionListViewTest extends TestCase {
 
 		$this->access_control = Mockery::mock( AccessControl::class );
 		$this->audit_logger   = Mockery::mock( AuditLogger::class );
-		$this->audit_logger->shouldReceive( 'log' )->byDefault()->andReturn( true );
+		$this->audit_logger->shouldReceive( 'require_log' )->byDefault()->andReturnNull();
 		$this->view           = new SubmissionListView( $this->access_control, $this->audit_logger );
 
 		$this->wpdb         = Mockery::mock( 'wpdb' );
@@ -87,6 +88,9 @@ class SubmissionListViewTest extends TestCase {
 		);
 
 		Functions\when( 'sanitize_text_field' )->returnArg();
+		Functions\when( 'sanitize_key' )->alias(
+			static fn ( string $key ): string => preg_replace( '/[^a-z0-9_\-]/', '', strtolower( $key ) )
+		);
 	}
 
 	protected function tearDown(): void {
@@ -106,7 +110,7 @@ class SubmissionListViewTest extends TestCase {
 			->with( 42 )->andReturn( false );
 
 		// AuditLogger::log should be called for supervisor access.
-		$this->audit_logger->shouldReceive( 'log' )->once()->andReturn( true );
+		$this->audit_logger->shouldReceive( 'require_log' )->once()->andReturnNull();
 		Functions\when( 'current_time' )->justReturn( '2026-01-01 00:00:00' );
 		Functions\when( 'wp_unslash' )->returnArg();
 
@@ -116,12 +120,33 @@ class SubmissionListViewTest extends TestCase {
 
 		$_GET = [];
 
-		ob_start();
-		$this->view->render( 42 );
-		$output = ob_get_clean();
+		$output = $this->capture_render( 42 );
 
 		// Table should show "no submissions" state.
 		$this->assertStringContainsString( 'Keine Einsendungen gefunden.', $output );
+	}
+
+	/**
+	 * @test
+	 * Supervisor list access fails closed before submission/form queries if audit is unavailable.
+	 */
+	public function test_supervisor_list_fails_closed_when_audit_fails(): void {
+		$this->access_control->shouldReceive( 'is_supervisor' )->once()->with( 42 )->andReturn( true );
+		$this->audit_logger->shouldReceive( 'require_log' )
+			->once()
+			->with( 42, 'view', null, null, 'recipient_list_view' )
+			->andThrow( new AuditException( 'audit unavailable' ) );
+		$this->wpdb->shouldNotReceive( 'get_results' );
+		$this->wpdb->shouldNotReceive( 'get_col' );
+		Functions\when( 'wp_die' )->alias(
+			static function ( string $message ): never {
+				throw new \RuntimeException( $message );
+			}
+		);
+
+		$this->expectException( \RuntimeException::class );
+		$this->expectExceptionMessage( 'nicht protokolliert werden' );
+		$this->view->render( 42 );
 	}
 
 	// ------------------------------------------------------------------
@@ -143,9 +168,7 @@ class SubmissionListViewTest extends TestCase {
 
 		$_GET = [];
 
-		ob_start();
-		$this->view->render( 10 );
-		$output = ob_get_clean();
+		$output = $this->capture_render( 10 );
 
 		$this->assertStringContainsString( 'Keine Einsendungen gefunden.', $output );
 	}
@@ -168,9 +191,7 @@ class SubmissionListViewTest extends TestCase {
 
 		$_GET = [];
 
-		ob_start();
-		$this->view->render( 1 );
-		$output = ob_get_clean();
+		$output = $this->capture_render( 1 );
 
 		$this->assertStringContainsString( 'Keine Einsendungen gefunden.', $output );
 	}
@@ -193,9 +214,7 @@ class SubmissionListViewTest extends TestCase {
 
 		$_GET = [ 'form_id' => '99' ];
 
-		ob_start();
-		$this->view->render( 10 );
-		$output = ob_get_clean();
+		$output = $this->capture_render( 10 );
 
 		// Should not crash, should show empty message.
 		$this->assertStringContainsString( 'Keine Einsendungen gefunden.', $output );
@@ -216,80 +235,17 @@ class SubmissionListViewTest extends TestCase {
 		Functions\when( 'wp_unslash' )->returnArg();
 
 		// Form::find_all returns one form.
-		$form_row = [
-			'id'                   => '1',
-			'title'                => 'Kontakt',
-			'slug'                 => 'kontakt',
-			'is_active'            => '1',
-			'retention_days'       => '90',
-			'legal_basis'          => 'consent',
-			'consent_text'         => 'Ja',
-			'consent_text_version' => '1',
-			'consent_locale'       => 'de_DE',
-			'recipient_email'      => null,
-			'encrypted_dek'        => null,
-			'dek_iv'               => null,
-			'created_at'           => '2026-01-01 00:00:00',
-			'updated_at'           => '2026-01-01 00:00:00',
-		];
+		$form_row = $this->make_form_row();
 		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
 		$this->wpdb->shouldReceive( 'get_results' )
 			->andReturn(
 				[ $form_row ], // Form::find_all
 				[
-					// Submission rows for form 1.
-					[
-						'id'                   => '100',
-						'form_id'              => '1',
-						'submitted_at'         => '2026-01-02 10:00:00',
-						'is_read'              => '0',
-						'expires_at'           => null,
-						'consent_text_version' => null,
-						'consent_timestamp'    => null,
-						'email_lookup_hash'    => null,
-						'consent_locale'       => null,
-						'is_restricted'        => '0',
-						'processed_by'         => '11',
-						'processed_at'         => '2026-01-02 09:00:00',
-					],
-					[
-						'id'                   => '101',
-						'form_id'              => '1',
-						'submitted_at'         => '2026-01-01 10:00:00',
-						'is_read'              => '1',
-						'expires_at'           => null,
-						'consent_text_version' => null,
-						'consent_timestamp'    => null,
-						'email_lookup_hash'    => null,
-						'consent_locale'       => null,
-						'is_restricted'        => '0',
-						'processed_by'         => '12',
-						'processed_at'         => '2026-01-02 09:30:00',
-					],
-					[
-						'id'                   => '102',
-						'form_id'              => '1',
-						'submitted_at'         => '2026-01-01 09:00:00',
-						'is_read'              => '0',
-						'expires_at'           => null,
-						'consent_text_version' => null,
-						'consent_timestamp'    => null,
-						'email_lookup_hash'    => null,
-						'consent_locale'       => null,
-						'is_restricted'        => '1',
-					],
-					[
-						'id'                   => '103',
-						'form_id'              => '1',
-						'submitted_at'         => '2025-12-31 10:00:00',
-						'is_read'              => '1',
-						'expires_at'           => null,
-						'consent_text_version' => null,
-						'consent_timestamp'    => null,
-						'email_lookup_hash'    => null,
-						'consent_locale'       => null,
-						'is_restricted'        => '0',
-					],
+					// Processed unread, processed read, restricted unread, ordinary read.
+					$this->make_submission_row( array( 'id' => '100', 'submitted_at' => '2026-01-02 10:00:00', 'is_read' => '0', 'processed_by' => '11', 'processed_at' => '2026-01-02 09:00:00' ) ),
+					$this->make_submission_row( array( 'id' => '101', 'submitted_at' => '2026-01-01 10:00:00', 'is_read' => '1', 'processed_by' => '12', 'processed_at' => '2026-01-02 09:30:00' ) ),
+					$this->make_submission_row( array( 'id' => '102', 'submitted_at' => '2026-01-01 09:00:00', 'is_read' => '0', 'is_restricted' => '1' ) ),
+					$this->make_submission_row( array( 'id' => '103', 'submitted_at' => '2025-12-31 10:00:00', 'is_read' => '1' ) ),
 				]
 			);
 
@@ -303,15 +259,40 @@ class SubmissionListViewTest extends TestCase {
 
 		$_GET = [];
 
-		ob_start();
-		$this->view->render( 1 );
-		$output = ob_get_clean();
+		$output = $this->capture_render( 1 );
 
 		// Processed takes precedence over both unread and read; restriction stays separate.
 		$this->assertStringContainsString( 'Neu', $output );
 		$this->assertStringContainsString( 'Gelesen', $output );
 		$this->assertSame( 2, substr_count( $output, 'Bearbeitet' ) );
 		$this->assertStringContainsString( 'Gesperrt (Art. 18)', $output );
+	}
+
+	public function test_pending_child_or_parent_status_takes_precedence_over_read_and_restriction(): void {
+		$this->access_control->shouldReceive( 'is_supervisor' )->with( 1 )->andReturn( true );
+		$this->access_control->shouldReceive( 'is_admin' )->with( 1 )->andReturn( false );
+		$this->wpdb->shouldReceive( 'insert' )->andReturn( 1 );
+		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
+		$this->wpdb->shouldReceive( 'get_results' )->andReturn(
+			array( $this->make_form_row() ),
+			array(
+				$this->make_submission_row( array( 'id' => '401', 'is_read' => '0', 'deletion_pending' => '1' ) ),
+				$this->make_submission_row( array( 'id' => '402', 'is_read' => '1', 'is_restricted' => '1', 'form_deletion_pending' => '1' ) ),
+			)
+		);
+		$this->wpdb->shouldReceive( 'get_var' )->andReturn( '2' );
+		Functions\when( 'current_time' )->justReturn( '2026-01-01 00:00:00' );
+		Functions\when( 'wp_unslash' )->returnArg();
+		Functions\when( 'get_transient' )->justReturn( false );
+		Functions\when( 'set_transient' )->justReturn( true );
+		Functions\when( 'wp_date' )->justReturn( '01.01.2026 10:00' );
+		Functions\when( 'get_option' )->justReturn( 'Y-m-d' );
+		$_GET = array();
+
+		$output = $this->capture_render( 1 );
+
+		$this->assertSame( 2, substr_count( $output, 'Löschung ausstehend' ) );
+		$this->assertStringNotContainsString( 'Gesperrt (Art. 18)', $output );
 	}
 
 	// ------------------------------------------------------------------
@@ -362,14 +343,166 @@ class SubmissionListViewTest extends TestCase {
 
 		$_GET = [];
 
-		ob_start();
-		$this->view->render( 20 );
-		$output = ob_get_clean();
+		$output = $this->capture_render( 20 );
 
 		// Form 2's title should appear.
 		$this->assertStringContainsString( 'Bewerbung', $output );
 		// Form 1 should NOT appear (not assigned).
 		$this->assertStringNotContainsString( 'Kontakt', $output );
+	}
+
+	/**
+	 * @test
+	 * Reader list and unread-count SQL exclude rows pending on either the submission or its parent form.
+	 */
+	public function test_reader_list_and_count_filter_child_and_parent_pending_rows(): void {
+		$this->access_control->shouldReceive( 'is_supervisor' )->with( 20 )->andReturn( false );
+		$this->access_control->shouldReceive( 'is_admin' )->with( 20 )->andReturn( false );
+		$this->wpdb->shouldReceive( 'prepare' )->andReturnUsing( static fn ( string $sql ): string => $sql );
+		$this->wpdb->shouldReceive( 'get_col' )->andReturn( array( '1' ) );
+		$this->wpdb->shouldReceive( 'get_row' )->andReturn(
+			array(
+				'id' => '1', 'title' => 'Kontakt', 'slug' => 'kontakt', 'is_active' => '1',
+				'retention_days' => '90', 'legal_basis' => 'consent', 'consent_text' => 'Ja',
+				'consent_text_version' => '1', 'consent_locale' => null, 'recipient_email' => null,
+				'encrypted_dek' => null, 'dek_iv' => null, 'deletion_pending' => '0',
+				'crypto_version' => '0', 'crypto_mac' => null,
+				'created_at' => '2026-01-01 00:00:00', 'updated_at' => '2026-01-01 00:00:00',
+			)
+		);
+		$this->wpdb->shouldReceive( 'get_results' )
+			->once()
+			->andReturnUsing(
+				function ( string $sql ): array {
+					$this->assertStringContainsString( 'deletion_pending', $sql );
+					$this->assertStringContainsString( 'dsgvo_forms', $sql );
+					return array(
+						array(
+							'id' => '201', 'form_id' => '1', 'submitted_at' => '2026-04-17 10:00:00',
+							'is_read' => '0', 'is_restricted' => '0', 'deletion_pending' => '0',
+							'crypto_version' => '0', 'crypto_mac' => null,
+						),
+					);
+				}
+			);
+		$this->wpdb->shouldReceive( 'get_var' )
+			->once()
+			->andReturnUsing(
+				function ( string $sql ): string {
+					$this->assertStringContainsString( 'deletion_pending', $sql );
+					$this->assertStringContainsString( 'dsgvo_forms', $sql );
+					return '1';
+				}
+			);
+		Functions\when( 'get_transient' )->justReturn( false );
+		Functions\when( 'set_transient' )->justReturn( true );
+		Functions\when( 'wp_date' )->justReturn( '17.04.2026 10:00' );
+		Functions\when( 'get_option' )->justReturn( 'Y-m-d' );
+		$_GET = array( 'status' => 'new' );
+
+		$output = $this->capture_render( 20 );
+
+		$this->assertStringContainsString( '201', $output );
+		$this->assertStringNotContainsString( 'dsgvo-empfaenger/view/202/', $output );
+	}
+
+	/**
+	 * @test
+	 * Single-form unread rows and their count use the same child+parent pending filter.
+	 */
+	public function test_single_form_unread_rows_and_count_filter_pending_states(): void {
+		$this->access_control->shouldReceive( 'is_supervisor' )->with( 20 )->andReturn( false );
+		$this->access_control->shouldReceive( 'is_admin' )->with( 20 )->andReturn( false );
+		$this->access_control->shouldReceive( 'can_view_form' )->with( 20, 1 )->andReturn( true );
+		$this->wpdb->shouldReceive( 'prepare' )->andReturnUsing( static fn ( string $sql ): string => $sql );
+		$this->wpdb->shouldReceive( 'get_col' )->andReturn( array( '1' ) );
+		$this->wpdb->shouldReceive( 'get_row' )->andReturn(
+			array(
+				'id' => '1', 'title' => 'Kontakt', 'slug' => 'kontakt', 'is_active' => '1',
+				'retention_days' => '90', 'legal_basis' => 'consent', 'consent_text' => 'Ja',
+				'consent_text_version' => '1', 'consent_locale' => null, 'recipient_email' => null,
+				'encrypted_dek' => null, 'dek_iv' => null, 'deletion_pending' => '0',
+				'crypto_version' => '0', 'crypto_mac' => null,
+				'created_at' => '2026-01-01 00:00:00', 'updated_at' => '2026-01-01 00:00:00',
+			)
+		);
+		$this->wpdb->shouldReceive( 'get_results' )->once()->andReturnUsing(
+			function ( string $sql ): array {
+				$this->assertStringContainsString( 'deletion_pending', $sql );
+				$this->assertStringContainsString( 'dsgvo_forms', $sql );
+				return array(
+					array(
+						'id' => '201', 'form_id' => '1', 'submitted_at' => '2026-04-17 10:00:00',
+						'is_read' => '0', 'is_restricted' => '0', 'deletion_pending' => '0',
+						'crypto_version' => '0', 'crypto_mac' => null,
+					),
+				);
+			}
+		);
+		$this->wpdb->shouldReceive( 'get_var' )->once()->andReturnUsing(
+			function ( string $sql ): string {
+				$this->assertStringContainsString( 'deletion_pending', $sql );
+				$this->assertStringContainsString( 'dsgvo_forms', $sql );
+				return '1';
+			}
+		);
+		Functions\when( 'get_transient' )->justReturn( false );
+		Functions\when( 'set_transient' )->justReturn( true );
+		Functions\when( 'wp_date' )->justReturn( '17.04.2026 10:00' );
+		Functions\when( 'get_option' )->justReturn( 'Y-m-d' );
+		$_GET = array( 'form_id' => '1', 'status' => 'new' );
+
+		$output = $this->capture_render( 20 );
+
+		$this->assertStringContainsString( '201', $output );
+		$this->assertStringNotContainsString( 'dsgvo-empfaenger/view/202/', $output );
+	}
+
+	/**
+	 * @test
+	 * Child-only and parent-only pending rows are both filtered before reader data reaches rendering.
+	 */
+	public function test_reader_view_renders_no_pending_child_or_parent_rows(): void {
+		$this->access_control->shouldReceive( 'is_supervisor' )->with( 20 )->andReturn( false );
+		$this->access_control->shouldReceive( 'is_admin' )->with( 20 )->andReturn( false );
+		$this->access_control->shouldReceive( 'can_view_form' )->with( 20, 1 )->andReturn( true );
+		$this->wpdb->shouldReceive( 'prepare' )->andReturnUsing( static fn ( string $sql ): string => $sql );
+		$this->wpdb->shouldReceive( 'get_col' )->once()->andReturn( array( '1' ) );
+		$this->wpdb->shouldReceive( 'get_row' )->once()->andReturn(
+			array(
+				'id' => '1', 'title' => 'Assigned form', 'slug' => 'assigned-form', 'is_active' => '1',
+				'retention_days' => '90', 'legal_basis' => 'contract', 'encrypted_dek' => null,
+				'dek_iv' => null, 'deletion_pending' => '0',
+			)
+		);
+		$this->wpdb->shouldReceive( 'get_results' )->once()->andReturnUsing(
+			function ( string $sql ): array {
+				$this->assertStringContainsString( 's.deletion_pending = %d', $sql );
+				$this->assertStringContainsString( 'f.deletion_pending = %d', $sql );
+				$this->assertStringContainsString( 's.is_read = %d', $sql );
+				$this->assertStringNotContainsString( 'encrypted_data', $sql );
+				return array();
+			}
+		);
+		$this->wpdb->shouldReceive( 'get_var' )->once()->andReturnUsing(
+			function ( string $sql ): string {
+				$this->assertStringContainsString( 's.deletion_pending = %d', $sql );
+				$this->assertStringContainsString( 'f.deletion_pending = %d', $sql );
+				$this->assertStringContainsString( 'COUNT(*)', $sql );
+				return '0';
+			}
+		);
+		Functions\when( 'get_transient' )->justReturn( false );
+		Functions\when( 'set_transient' )->justReturn( true );
+		Functions\when( 'wp_date' )->justReturn( '17.04.2026 10:00' );
+		Functions\when( 'get_option' )->justReturn( 'Y-m-d' );
+		$_GET = array( 'form_id' => '1', 'status' => 'new' );
+
+		$output = $this->capture_render( 20 );
+
+		$this->assertStringContainsString( 'Keine Einsendungen gefunden.', $output );
+		$this->assertStringNotContainsString( 'pending-child-row-901', $output );
+		$this->assertStringNotContainsString( 'pending-parent-row-902', $output );
 	}
 
 	// ------------------------------------------------------------------
@@ -434,9 +567,7 @@ class SubmissionListViewTest extends TestCase {
 
 		$_GET = [];
 
-		ob_start();
-		$this->view->render( 42 );
-		$output = ob_get_clean();
+		$output = $this->capture_render( 42 );
 
 		$this->assertStringContainsString( 'Kontakt', $output );
 		$this->assertStringContainsString( 'Bewerbung', $output );
@@ -489,9 +620,7 @@ class SubmissionListViewTest extends TestCase {
 
 		$_GET = [ 'form_id' => '1', 'status' => 'new' ];
 
-		ob_start();
-		$this->view->render( 1 );
-		$output = ob_get_clean();
+		$output = $this->capture_render( 1 );
 
 		$this->assertStringContainsString( 'Neu', $output );
 		$this->assertStringContainsString( 'Anzeigen', $output );
@@ -543,9 +672,7 @@ class SubmissionListViewTest extends TestCase {
 
 		$_GET = [ 'form_id' => '1' ];
 
-		ob_start();
-		$this->view->render( 1 );
-		$output = ob_get_clean();
+		$output = $this->capture_render( 1 );
 
 		$this->assertStringContainsString( 'font-weight:600', $output );
 	}
@@ -596,9 +723,7 @@ class SubmissionListViewTest extends TestCase {
 
 		$_GET = [ 'form_id' => '1' ];
 
-		ob_start();
-		$this->view->render( 1 );
-		$output = ob_get_clean();
+		$output = $this->capture_render( 1 );
 
 		$this->assertStringContainsString( 'dsgvo-empfaenger/view/42/', $output );
 		$this->assertStringContainsString( 'Anzeigen', $output );
@@ -640,9 +765,7 @@ class SubmissionListViewTest extends TestCase {
 
 		$_GET = [ 'form_id' => '1', 'status' => 'new' ];
 
-		ob_start();
-		$this->view->render( 1 );
-		$output = ob_get_clean();
+		$output = $this->capture_render( 1 );
 
 		$this->assertStringContainsString( 'Filter zuruecksetzen', $output );
 	}
@@ -662,9 +785,7 @@ class SubmissionListViewTest extends TestCase {
 
 		$_GET = [];
 
-		ob_start();
-		$this->view->render( 1 );
-		$output = ob_get_clean();
+		$output = $this->capture_render( 1 );
 
 		$this->assertStringNotContainsString( 'Filter zuruecksetzen', $output );
 	}
@@ -684,52 +805,15 @@ class SubmissionListViewTest extends TestCase {
 		Functions\when( 'wp_unslash' )->returnArg();
 
 		// One form, two submissions (less than PER_PAGE).
-		$form_row = [
-			'id'                   => '1',
-			'title'                => 'Kontakt',
-			'slug'                 => 'kontakt',
-			'is_active'            => '1',
-			'retention_days'       => '90',
-			'legal_basis'          => 'consent',
-			'consent_text'         => 'Ja',
-			'consent_text_version' => '1',
-			'consent_locale'       => 'de_DE',
-			'recipient_email'      => null,
-			'encrypted_dek'        => null,
-			'dek_iv'               => null,
-			'created_at'           => '2026-01-01 00:00:00',
-			'updated_at'           => '2026-01-01 00:00:00',
-		];
+		$form_row = $this->make_form_row();
 
 		$this->wpdb->shouldReceive( 'prepare' )->andReturn( 'SQL' );
 		$this->wpdb->shouldReceive( 'get_results' )
 			->andReturn(
 				[ $form_row ],
 				[
-					[
-						'id'                   => '100',
-						'form_id'              => '1',
-						'submitted_at'         => '2026-01-02 10:00:00',
-						'is_read'              => '0',
-						'expires_at'           => null,
-						'consent_text_version' => null,
-						'consent_timestamp'    => null,
-						'email_lookup_hash'    => null,
-						'consent_locale'       => null,
-						'is_restricted'        => '0',
-					],
-					[
-						'id'                   => '101',
-						'form_id'              => '1',
-						'submitted_at'         => '2026-01-01 10:00:00',
-						'is_read'              => '1',
-						'expires_at'           => null,
-						'consent_text_version' => null,
-						'consent_timestamp'    => null,
-						'email_lookup_hash'    => null,
-						'consent_locale'       => null,
-						'is_restricted'        => '0',
-					],
+					$this->make_submission_row( array( 'id' => '100', 'submitted_at' => '2026-01-02 10:00:00', 'is_read' => '0' ) ),
+					$this->make_submission_row( array( 'id' => '101', 'submitted_at' => '2026-01-01 10:00:00', 'is_read' => '1' ) ),
 				]
 			);
 
@@ -743,9 +827,7 @@ class SubmissionListViewTest extends TestCase {
 
 		$_GET = [];
 
-		ob_start();
-		$this->view->render( 1 );
-		$output = ob_get_clean();
+		$output = $this->capture_render( 1 );
 
 		// With 2 submissions < PER_PAGE, shows _n() count (not page/total).
 		$this->assertStringContainsString( 'Einsendungen', $output );
@@ -767,5 +849,80 @@ class SubmissionListViewTest extends TestCase {
 		$this->assertIsInt( $constant );
 		$this->assertGreaterThan( 0, $constant );
 		$this->assertLessThanOrEqual( 100, $constant, 'PER_PAGE must not exceed 100 to prevent memory issues.' );
+	}
+
+	/**
+	 * Builds a full form row used by list rendering tests, with per-case overrides.
+	 *
+	 * @param array<string, mixed> $overrides Row values to replace.
+	 * @return array<string, mixed>
+	 */
+	private function make_form_row( array $overrides = array() ): array {
+		return array_merge(
+			array(
+				'id'                   => '1',
+				'title'                => 'Kontakt',
+				'slug'                 => 'kontakt',
+				'is_active'            => '1',
+				'retention_days'       => '90',
+				'legal_basis'          => 'consent',
+				'consent_text'         => 'Ja',
+				'consent_version'      => '1',
+				'consent_locale'       => 'de_DE',
+				'recipient_email'      => null,
+				'encrypted_dek'        => null,
+				'dek_iv'               => null,
+				'deletion_pending'     => '0',
+				'crypto_version'       => '0',
+				'crypto_mac'           => null,
+				'created_at'           => '2026-01-01 00:00:00',
+				'updated_at'           => '2026-01-01 00:00:00',
+			),
+			$overrides
+		);
+	}
+
+	/**
+	 * Builds a complete list projection row so status/ID assertions remain local.
+	 *
+	 * @param array<string, mixed> $overrides Row values to replace.
+	 * @return array<string, mixed>
+	 */
+	private function make_submission_row( array $overrides = array() ): array {
+		return array_merge(
+			array(
+				'id'                    => '0',
+				'form_id'               => '1',
+				'submitted_at'          => '2026-01-01 10:00:00',
+				'is_read'               => '0',
+				'expires_at'            => null,
+				'consent_text_version'  => null,
+				'consent_timestamp'     => null,
+				'email_lookup_hash'     => null,
+				'consent_locale'        => null,
+				'is_restricted'         => '0',
+				'deletion_pending'      => '0',
+				'form_deletion_pending' => '0',
+				'processed_by'          => null,
+				'processed_at'          => null,
+			),
+			$overrides
+		);
+	}
+
+	/**
+	 * Captures render output and closes every buffer opened by the capture, even when render throws.
+	 */
+	private function capture_render( int $user_id ): string {
+		$initial_level = ob_get_level();
+		ob_start();
+		try {
+			$this->view->render( $user_id );
+			return (string) ob_get_contents();
+		} finally {
+			while ( ob_get_level() > $initial_level ) {
+				ob_end_clean();
+			}
+		}
 	}
 }

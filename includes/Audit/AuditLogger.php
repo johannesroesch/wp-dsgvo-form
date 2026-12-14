@@ -38,12 +38,19 @@ class AuditLogger {
 	 */
 	public const ALLOWED_ACTIONS = array(
 		'view',
+		'view_restricted',
+		'data_subject_search',
 		'export',
 		'delete',
+		'delete_intent',
+		'deletion_retry',
+		'privacy_export',
+		'privacy_erase',
 		'restrict',
 		'privacy_notice_acknowledged',
 		'kek_rotation',
 		'kek_rotation_rehash',
+		'crypto_header_migration',
 		'capability_granted',
 		'capability_revoked',
 		'processed',
@@ -74,6 +81,16 @@ class AuditLogger {
 	}
 
 	/**
+	 * Checks whether an audit action is registered for logging.
+	 *
+	 * @param string $action Action name.
+	 * @return bool True when the action is allowed.
+	 */
+	public function is_action_allowed( string $action ): bool {
+		return in_array( $action, self::ALLOWED_ACTIONS, true );
+	}
+
+	/**
 	 * Logs an access event to the audit table.
 	 *
 	 * SEC-AUDIT-01: Records who accessed which submission and when.
@@ -94,7 +111,7 @@ class AuditLogger {
 		?int $form_id = null,
 		?string $details = null
 	): bool {
-		if ( ! in_array( $action, self::ALLOWED_ACTIONS, true ) ) {
+		if ( ! $this->is_action_allowed( $action ) ) {
 			return false;
 		}
 
@@ -129,6 +146,193 @@ class AuditLogger {
 		);
 
 		return false !== $result;
+	}
+
+	/**
+	 * Records a required audit event or raises an exception.
+	 *
+	 * @param int         $user_id       The WordPress user ID performing the action.
+	 * @param string      $action        The action type.
+	 * @param int|null    $submission_id The affected submission ID.
+	 * @param int|null    $form_id       The affected form ID.
+	 * @param string|null $details       Optional non-sensitive details.
+	 * @throws AuditException If the event cannot be recorded.
+	 */
+	public function require_log(
+		int $user_id,
+		string $action,
+		?int $submission_id = null,
+		?int $form_id = null,
+		?string $details = null
+	): void {
+		try {
+			$logged = $this->log( $user_id, $action, $submission_id, $form_id, $details );
+		} catch ( \Throwable $error ) {
+			throw new AuditException( 'Required audit event could not be recorded.', 0, $error );
+		}
+
+		if ( ! $logged ) {
+			throw new AuditException( 'Required audit event could not be recorded.' );
+		}
+	}
+
+	/**
+	 * Records a trusted internal event with actor 0 and no client IP.
+	 *
+	 * This method is for trusted plugin-internal callers only. Client-provided
+	 * actor IDs and IP addresses must never be passed through this API. Details
+	 * must contain operational metadata only, never form values or email addresses.
+	 *
+	 * @param string               $action        The action type.
+	 * @param int                  $form_id       The affected form ID.
+	 * @param int                  $submission_id The affected submission ID.
+	 * @param array<string, mixed> $details       Optional non-sensitive details.
+	 * @return bool True if the event was inserted successfully.
+	 */
+	public function log_system( string $action, int $form_id, int $submission_id, array $details = array() ): bool {
+		if ( ! $this->is_action_allowed( $action ) ) {
+			return false;
+		}
+
+		$encoded_details = null;
+		if ( ! empty( $details ) ) {
+			$encoded_details = wp_json_encode( $details );
+			if ( false === $encoded_details ) {
+				return false;
+			}
+		}
+
+		global $wpdb;
+		$table  = $wpdb->prefix . 'dsgvo_audit_log';
+		$result = $wpdb->insert(
+			$table,
+			array(
+				'user_id'       => 0,
+				'action'        => $action,
+				'submission_id' => $submission_id,
+				'form_id'       => $form_id,
+				'ip_address'    => null,
+				'details'       => $encoded_details,
+				'created_at'    => current_time( 'mysql', true ),
+			),
+			array( '%d', '%s', '%d', '%d', '%s', '%s', '%s' )
+		);
+
+		return false !== $result;
+	}
+
+	/**
+	 * Changes the Art. 18 restriction and its audit record atomically.
+	 *
+	 * The audit insert and submission update are kept in one database
+	 * transaction. Any initialization, write, or commit failure returns false
+	 * and attempts to roll back so no unaudited flag change is reported.
+	 *
+	 * @param int  $user_id       The authorized actor.
+	 * @param int  $submission_id The affected submission ID.
+	 * @param bool $restricted    Whether processing should be restricted.
+	 * @return bool True only when the transaction committed successfully.
+	 */
+	public function set_submission_restricted( int $user_id, int $submission_id, bool $restricted ): bool {
+		global $wpdb;
+		$table       = $wpdb->prefix . 'dsgvo_submissions';
+		$forms_table = $wpdb->prefix . 'dsgvo_forms';
+		$audit_table = $wpdb->prefix . 'dsgvo_audit_log';
+
+		try {
+			if ( ! $this->is_innodb_table( $table ) || ! $this->is_innodb_table( $forms_table ) || ! $this->is_innodb_table( $audit_table ) ) {
+				return false;
+			}
+
+			if ( false === $wpdb->query( 'START TRANSACTION' ) ) {
+				$this->rollback_transaction();
+				return false;
+			}
+		} catch ( \Throwable $error ) {
+			return false;
+		}
+
+		try {
+			$row = $wpdb->get_row(
+				$wpdb->prepare(
+					"SELECT s.form_id, s.is_restricted, s.deletion_pending, f.deletion_pending AS form_deletion_pending FROM `{$table}` AS s INNER JOIN `{$forms_table}` AS f ON f.id = s.form_id WHERE s.id = %d FOR UPDATE",
+					$submission_id
+				),
+				ARRAY_A
+			);
+
+			if (
+				! is_array( $row )
+				|| 1 === (int) $row['deletion_pending']
+				|| 1 === (int) $row['form_deletion_pending']
+			) {
+				$this->rollback_transaction();
+				return false;
+			}
+
+			$details = $restricted ? 'restricted' : 'unrestricted';
+			if ( ! $this->log( $user_id, 'restrict', $submission_id, (int) $row['form_id'], $details ) ) {
+				$this->rollback_transaction();
+				return false;
+			}
+
+			if ( (int) $row['is_restricted'] !== (int) $restricted ) {
+				$updated = $wpdb->update(
+					$table,
+					array( 'is_restricted' => (int) $restricted ),
+					array( 'id' => $submission_id ),
+					array( '%d' ),
+					array( '%d' )
+				);
+
+				if ( false === $updated || 1 !== (int) $updated ) {
+					$this->rollback_transaction();
+					return false;
+				}
+			}
+
+			if ( false === $wpdb->query( 'COMMIT' ) ) {
+				$this->rollback_transaction();
+				return false;
+			}
+
+			return true;
+		} catch ( \Throwable $error ) {
+			$this->rollback_transaction();
+			return false;
+		}
+	}
+
+	/**
+	 * Best-effort rollback that never turns a failed transition into success.
+	 */
+	private function rollback_transaction(): void {
+		global $wpdb;
+		try {
+			$wpdb->query( 'ROLLBACK' );
+		} catch ( \Throwable $error ) {
+			// The caller still returns failure; never claim the state transition succeeded.
+			return;
+		}
+	}
+
+	/**
+	 * Verifies that a table participates in rollback-capable transactions.
+	 *
+	 * @param string $table Full table name derived from the trusted WP prefix.
+	 * @return bool True only when the table engine is InnoDB.
+	 */
+	private function is_innodb_table( string $table ): bool {
+		global $wpdb;
+
+		$engine = $wpdb->get_var(
+			$wpdb->prepare(
+				'SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s',
+				$table
+			)
+		);
+
+		return is_string( $engine ) && 0 === strcasecmp( $engine, 'InnoDB' );
 	}
 
 	/**

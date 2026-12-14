@@ -30,6 +30,24 @@ namespace WP_CLI\Utils {
 	}
 }
 
+namespace WP_CLI {
+	if ( ! class_exists( 'WP_CLI\\Utils' ) ) {
+		/** Static utility API used by WP-CLI command implementations. */
+		class Utils {
+			public static function get_flag_value( array $assoc_args, string $flag, $default = false ) {
+				return array_key_exists( $flag, $assoc_args ) ? $assoc_args[ $flag ] : $default;
+			}
+
+			public static function make_progress_bar( string $message, int $count ): object {
+				return new class {
+					public function tick( int $n = 1 ): void {}
+					public function finish(): void {}
+				};
+			}
+		}
+	}
+}
+
 namespace {
 	if ( ! class_exists( 'WP_CLI' ) ) {
 		/**
@@ -94,14 +112,36 @@ namespace WpDsgvoForm\Tests\Unit\Cli {
 	class KekRotateCommandTest extends TestCase {
 
 		private KekRotateCommand $command;
+		private mixed $previous_wpdb = null;
+		private bool $had_previous_wpdb = false;
 
 		protected function setUp(): void {
 			parent::setUp();
+			$this->had_previous_wpdb = array_key_exists( 'wpdb', $GLOBALS );
+			$this->previous_wpdb = $GLOBALS['wpdb'] ?? null;
+			$wpdb = \Mockery::mock( 'wpdb' )->shouldIgnoreMissing();
+			$wpdb->prefix = 'wp_';
+			$wpdb->shouldReceive( 'prepare' )->byDefault()->andReturnUsing(
+				static fn ( string $query, ...$args ): string => $query
+			);
+			$wpdb->shouldReceive( 'get_var' )->byDefault()->andReturnUsing(
+				static fn ( string $query ): string => str_contains( $query, 'GET_LOCK' ) || str_contains( $query, 'RELEASE_LOCK' ) ? '1' : '0'
+			);
+			$GLOBALS['wpdb'] = $wpdb;
 
 			$this->command = new KekRotateCommand();
 			\WP_CLI::reset();
 
 			Functions\when( '__' )->returnArg( 1 );
+		}
+
+		protected function tearDown(): void {
+			if ( $this->had_previous_wpdb ) {
+				$GLOBALS['wpdb'] = $this->previous_wpdb;
+			} else {
+				unset( $GLOBALS['wpdb'] );
+			}
+			parent::tearDown();
 		}
 
 		// ──────────────────────────────────────────────────
@@ -131,6 +171,66 @@ namespace WpDsgvoForm\Tests\Unit\Cli {
 			$this->expectExceptionMessageMatches( '/new-key.*generate/i' );
 
 			( $this->command )( [], [] );
+		}
+
+		/**
+		 * @test
+		 * @security-relevant Crypto-header baseline signing requires explicit operator confirmation.
+		 */
+		public function test_crypto_header_migration_requires_trusted_baseline_confirmation(): void {
+			$this->expectException( \RuntimeException::class );
+			$this->expectExceptionMessage( 'Verify a backup and integrity baseline' );
+
+			( $this->command )( [], array(
+				'migrate-crypto-headers' => true,
+				'baseline-fingerprint'   => str_repeat( 'a', 64 ),
+			) );
+		}
+
+		/**
+		 * @test
+		 * @security-relevant Migration refuses malformed baseline fingerprints before invoking the service.
+		 */
+		public function test_crypto_header_migration_rejects_invalid_baseline_fingerprint(): void {
+			$this->expectException( \RuntimeException::class );
+			$this->expectExceptionMessage( '64 lowercase SHA-256 hex' );
+
+			( $this->command )( [], array(
+				'migrate-crypto-headers' => true,
+				'baseline-fingerprint'   => 'not-a-fingerprint',
+				'confirm-trusted-baseline' => true,
+			) );
+		}
+
+		/**
+		 * @test
+		 * @security-relevant Baseline migration is a separate operation from KEK rotation/lookup rehash.
+		 */
+		public function test_crypto_header_migration_rejects_rotation_flags(): void {
+			$this->expectException( \RuntimeException::class );
+			$this->expectExceptionMessage( 'invoked separately' );
+
+			( $this->command )( [], array(
+				'migrate-crypto-headers' => true,
+				'baseline-fingerprint'   => str_repeat( 'a', 64 ),
+				'confirm-trusted-baseline' => true,
+				'generate'                => true,
+			) );
+		}
+
+		/**
+		 * @test
+		 * @security-relevant Migration command requires the exact explicit confirmation flag.
+		 */
+		public function test_crypto_header_migration_requires_exact_confirmation_flag(): void {
+			$this->expectException( \RuntimeException::class );
+			$this->expectExceptionMessage( 'confirm-trusted-baseline' );
+
+			( $this->command )( [], array(
+				'migrate-crypto-headers' => true,
+				'baseline-fingerprint'   => hash( 'sha256', 'test trusted baseline' ),
+				'confirm-trusted-baseline' => false,
+			) );
 		}
 
 		/**
@@ -232,5 +332,64 @@ namespace WpDsgvoForm\Tests\Unit\Cli {
 
 			$this->addToAssertionCount( 1 );
 		}
+
+		/**
+		 * @test
+		 * @security-relevant A partial rehash reports the committed prefix and recovery state, never full success.
+		 */
+		public function test_rehash_cli_reports_partial_commits_and_recovery_without_success_claim(): void {
+			$rotation = \Mockery::mock( KekRotation::class );
+			$rotation->shouldReceive( 'rehash_lookups' )->once()->andReturn( array(
+				'success'               => false,
+				'complete'              => false,
+				'incomplete'            => true,
+				'state'                 => 'partial',
+				'submissions_total'     => 2,
+				'submissions_rehashed'  => 1,
+				'submissions_updated'   => 1,
+				'submissions_errors'    => 1,
+				'audit_errors'          => 0,
+				'submissions_skipped'   => 1,
+				'submissions_processed' => 2,
+				'errors'                => array( 'Submission #2: MAC mismatch' ),
+			) );
+
+		$method = new \ReflectionMethod( KekRotateCommand::class, 'execute_rehash' );
+		$method->invoke( $this->command, $rotation, base64_encode( random_bytes( 32 ) ), 10 );
+
+		$this->assertNotEmpty( \WP_CLI::$warning_messages );
+		$this->assertStringContainsString( 'Rehash INCOMPLETE: 1 rows were verified, 1 database updates remain committed', implode( ' ', \WP_CLI::$warning_messages ) );
+		$this->assertStringContainsString( 'resume with', implode( ' ', \WP_CLI::$warning_messages ) );
+		$this->assertEmpty( \WP_CLI::$success_messages );
+		$this->assertStringNotContainsString( 'All 2 candidate lookup hashes were updated', implode( ' ', \WP_CLI::$log_messages ) );
+	}
+
+	/**
+	 * @test
+	 * @security-relevant A pre-mutation rehash failure reports zero committed updates.
+	 */
+	public function test_rehash_cli_reports_no_mutation_when_intent_audit_fails(): void {
+		$rotation = \Mockery::mock( KekRotation::class );
+		$rotation->shouldReceive( 'rehash_lookups' )->once()->andReturn( array(
+			'success'               => false,
+			'complete'              => false,
+			'incomplete'            => true,
+			'state'                 => 'not_started',
+			'submissions_total'     => 3,
+			'submissions_rehashed'  => 0,
+			'submissions_updated'   => 0,
+			'submissions_errors'    => 0,
+			'audit_errors'          => 1,
+			'submissions_skipped'   => 0,
+			'submissions_processed' => 0,
+			'errors'                => array( 'Intent audit failed; no rows changed.' ),
+		) );
+
+		$method = new \ReflectionMethod( KekRotateCommand::class, 'execute_rehash' );
+		$method->invoke( $this->command, $rotation, base64_encode( random_bytes( 32 ) ), 10 );
+
+		$this->assertStringContainsString( 'Rehash did not start; no lookup updates were committed.', implode( ' ', \WP_CLI::$warning_messages ) );
+		$this->assertStringNotContainsString( 'All 3 candidate lookup hashes were updated', implode( ' ', \WP_CLI::$success_messages ) );
+	}
 	}
 }

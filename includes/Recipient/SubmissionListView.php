@@ -16,6 +16,7 @@ defined( 'ABSPATH' ) || exit;
 
 use WpDsgvoForm\Auth\AccessControl;
 use WpDsgvoForm\Audit\AuditLogger;
+use WpDsgvoForm\Audit\AuditException;
 use WpDsgvoForm\Models\Form;
 use WpDsgvoForm\Models\Recipient;
 use WpDsgvoForm\Models\Submission;
@@ -51,15 +52,23 @@ class SubmissionListView {
 
 		// SEC-AUDIT-01: Log supervisor list access.
 		if ( $is_supervisor ) {
-			$this->audit_logger->log( $user_id, 'view', null, null, 'recipient_list_view' );
+			try {
+				$this->audit_logger->require_log( $user_id, 'view', null, null, 'recipient_list_view' );
+			} catch ( AuditException $error ) {
+				wp_die( esc_html__( 'Der Zugriff konnte nicht protokolliert werden. Die Einsendungen werden daher nicht angezeigt.', 'wp-dsgvo-form' ), 500 );
+			}
 		}
 
 		$accessible_forms = $this->get_accessible_forms( $user_id, $is_supervisor );
 
 		// Filter parameters from GET.
-		$filter_form_id = absint( $_GET['form_id'] ?? 0 ); // nosemgrep: echoed-request — absint() + selected()/esc_url() escapen den Wert // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-		$filter_status  = sanitize_text_field( wp_unslash( $_GET['status'] ?? '' ) ); // nosemgrep: echoed-request — sanitize_text_field() + selected()/esc_url() escapen den Wert // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-		$current_page   = max( 1, absint( $_GET['paged'] ?? 1 ) ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		$form_id_input = $_GET['form_id'] ?? ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only list filter; it does not change state.
+		$status_input  = $_GET['status'] ?? ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only list filter; it does not change state.
+		$page_input    = $_GET['paged'] ?? 1; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only pagination; it does not change state.
+
+		$filter_form_id = is_scalar( $form_id_input ) ? absint( wp_unslash( (string) $form_id_input ) ) : 0;
+		$filter_status  = is_scalar( $status_input ) ? sanitize_key( wp_unslash( (string) $status_input ) ) : '';
+		$current_page   = max( 1, is_scalar( $page_input ) ? absint( wp_unslash( (string) $page_input ) ) : 1 );
 
 		// Verify form access for filter.
 		if ( $filter_form_id > 0 && ! $this->access_control->can_view_form( $user_id, $filter_form_id ) ) {
@@ -287,6 +296,10 @@ class SubmissionListView {
 	 * @return string Status label.
 	 */
 	private function get_status_label( Submission $submission ): string {
+		if ( $submission->deletion_pending || $submission->form_deletion_pending ) {
+			return __( 'Löschung ausstehend', 'wp-dsgvo-form' );
+		}
+
 		$labels = array();
 
 		if ( null !== $submission->processed_by && null !== $submission->processed_at ) {

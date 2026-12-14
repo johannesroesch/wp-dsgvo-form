@@ -12,6 +12,7 @@ declare(strict_types=1);
 namespace WpDsgvoForm\Tests\Unit\Admin;
 
 use WpDsgvoForm\Admin\HealthCheckWidget;
+use WpDsgvoForm\Encryption\KeyManager;
 use WpDsgvoForm\Tests\TestCase;
 use Brain\Monkey\Actions;
 use Brain\Monkey\Functions;
@@ -142,6 +143,22 @@ class HealthCheckWidgetTest extends TestCase {
 		// AES-256-GCM should be available on modern PHP.
 		$gcm_available = in_array( 'aes-256-gcm', openssl_get_cipher_methods(), true );
 		$this->assertSame( $gcm_available, $checks[2]['ok'] );
+	}
+
+	/**
+	 * @test
+	 * The round-trip health check uses the authenticated in-memory self-test, never unbound DEK decryption.
+	 */
+	public function test_roundtrip_uses_key_manager_self_test(): void {
+		$key_manager = \Mockery::mock( KeyManager::class );
+		$key_manager->shouldReceive( 'self_test' )->once()->andReturn( true );
+		$key_manager->shouldNotReceive( 'decrypt_dek' );
+
+		$widget = new HealthCheckWidget();
+		$method = new \ReflectionMethod( HealthCheckWidget::class, 'test_roundtrip' );
+		$method->setAccessible( true );
+
+		$this->assertTrue( $method->invoke( $widget, $key_manager ) );
 	}
 
 	/**
