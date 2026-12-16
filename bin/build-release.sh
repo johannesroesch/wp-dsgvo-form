@@ -124,6 +124,8 @@ command -v node    >/dev/null 2>&1 || MISSING+=("node")
 command -v npm     >/dev/null 2>&1 || MISSING+=("npm")
 command -v composer >/dev/null 2>&1 || MISSING+=("composer")
 command -v zip     >/dev/null 2>&1 || MISSING+=("zip")
+command -v unzip   >/dev/null 2>&1 || MISSING+=("unzip")
+command -v python3 >/dev/null 2>&1 || MISSING+=("python3")
 command -v openssl >/dev/null 2>&1 || MISSING+=("openssl")
 
 if [[ ${#MISSING[@]} -gt 0 ]]; then
@@ -302,7 +304,7 @@ EXCLUDES=(
 
 EXCLUDE_ARGS=()
 for pattern in "${EXCLUDES[@]}"; do
-    EXCLUDE_ARGS+=(-x "$pattern")
+    EXCLUDE_ARGS+=(-x "$PLUGIN_SLUG/$pattern")
 done
 
 if $DRY_RUN; then
@@ -381,10 +383,47 @@ if $DRY_RUN; then
     info "$FILE_COUNT files would be included"
     info "Dry run complete — no ZIP created"
 else
+    # ZIP paths must contain the stable plugin directory, independently of the
+    # checkout/worktree name. WordPress uses this directory to replace updates.
+    case "$OUTPUT" in
+        /*) ;;
+        *) OUTPUT="$PLUGIN_DIR/$OUTPUT" ;;
+    esac
     rm -f "$OUTPUT"
 
-    cd "$PLUGIN_DIR"
-    zip -r "$OUTPUT" . "${EXCLUDE_ARGS[@]}" -q
+    STAGING_DIR="$(mktemp -d)"
+    cleanup_package() {
+        rm -f "$STAGING_DIR/$PLUGIN_SLUG"
+        rmdir "$STAGING_DIR"
+    }
+    trap cleanup_package EXIT
+    ln -s "$PLUGIN_DIR" "$STAGING_DIR/$PLUGIN_SLUG"
+    (
+        cd "$STAGING_DIR"
+        zip -r "$OUTPUT" "$PLUGIN_SLUG" "${EXCLUDE_ARGS[@]}" -q
+    )
+    cleanup_package
+    trap - EXIT
+
+    unzip -tq "$OUTPUT"
+    python3 - "$OUTPUT" <<'PY'
+import sys
+from pathlib import PurePosixPath
+from zipfile import ZipFile
+
+with ZipFile(sys.argv[1]) as archive:
+    names = archive.namelist()
+    if not names or any(
+        not name.startswith("wp-dsgvo-form/")
+        or "\\" in name
+        or ".." in PurePosixPath(name).parts
+        for name in names
+    ):
+        raise SystemExit("Release ZIP must contain only the wp-dsgvo-form/ directory")
+    if names.count("wp-dsgvo-form/wp-dsgvo-form.php") != 1:
+        raise SystemExit("Release ZIP must contain wp-dsgvo-form/wp-dsgvo-form.php exactly once")
+print("Release ZIP plugin directory verified: wp-dsgvo-form/")
+PY
 
     ZIP_SIZE=$(du -h "$OUTPUT" | cut -f1 | tr -d ' ')
     ZIP_COUNT=$(unzip -l "$OUTPUT" | tail -1 | awk '{print $2}')

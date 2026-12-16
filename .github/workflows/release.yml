@@ -1234,7 +1234,8 @@ jobs:
           python3 - "$RELEASE_VERSION" <<'PY'
           import re
           import sys
-          from pathlib import Path
+          from pathlib import Path, PurePosixPath
+          from zipfile import ZipFile
 
           version = sys.argv[1]
           if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version):
@@ -1242,6 +1243,17 @@ jobs:
           checksum_lines = Path("wp-dsgvo-form.zip.sha256").read_text(encoding="ascii").splitlines()
           if len(checksum_lines) != 1 or not re.fullmatch(r"[0-9a-f]{64}  wp-dsgvo-form\.zip", checksum_lines[0]):
               raise SystemExit("Checksum file has an unexpected format")
+          with ZipFile("wp-dsgvo-form.zip") as archive:
+              names = archive.namelist()
+              if not names or any(
+                  not name.startswith("wp-dsgvo-form/")
+                  or "\\" in name
+                  or ".." in PurePosixPath(name).parts
+                  for name in names
+              ):
+                  raise SystemExit("Release ZIP must contain only the wp-dsgvo-form/ directory")
+              if names.count("wp-dsgvo-form/wp-dsgvo-form.php") != 1:
+                  raise SystemExit("Release ZIP must contain wp-dsgvo-form/wp-dsgvo-form.php exactly once")
           notes = Path("RELEASE_NOTES.md").read_text(encoding="utf-8")
           if f"## wp-dsgvo-form v{version}" not in notes:
               raise SystemExit("Release notes version does not match build output")
