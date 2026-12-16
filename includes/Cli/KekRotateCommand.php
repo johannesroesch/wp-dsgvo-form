@@ -19,6 +19,7 @@ use WpDsgvoForm\Encryption\CryptoAuthenticator;
 use WpDsgvoForm\Encryption\CryptoHeaderMigrationService;
 use WpDsgvoForm\Encryption\KekRotation;
 use WpDsgvoForm\Encryption\KeyManager;
+use WpDsgvoForm\Models\Form;
 
 /**
  * Manages DSGVO form encryption keys.
@@ -95,18 +96,18 @@ class KekRotateCommand {
 	 * @param string[] $assoc_args Named arguments.
 	 */
 	public function __invoke( array $args, array $assoc_args ): void {
-		if ( \WP_CLI\Utils::get_flag_value( $assoc_args, 'migrate-crypto-headers', false ) ) {
-			if ( \WP_CLI\Utils::get_flag_value( $assoc_args, 'dry-run', false )
+		if ( \WP_CLI\Utils\get_flag_value( $assoc_args, 'migrate-crypto-headers', false ) ) {
+			if ( \WP_CLI\Utils\get_flag_value( $assoc_args, 'dry-run', false )
 				|| isset( $assoc_args['new-key'] )
-				|| \WP_CLI\Utils::get_flag_value( $assoc_args, 'generate', false )
-				|| \WP_CLI\Utils::get_flag_value( $assoc_args, 'rehash-lookups', false )
+				|| \WP_CLI\Utils\get_flag_value( $assoc_args, 'generate', false )
+				|| \WP_CLI\Utils\get_flag_value( $assoc_args, 'rehash-lookups', false )
 			) {
 				\WP_CLI::error( 'Crypto-header migration must be invoked separately from KEK rotation and rehash flags.' );
 			}
 			$this->migrate_crypto_headers( $assoc_args );
 			return;
 		}
-		if ( \WP_CLI\Utils::get_flag_value( $assoc_args, 'rehash-only', false ) ) {
+		if ( \WP_CLI\Utils\get_flag_value( $assoc_args, 'rehash-only', false ) ) {
 			$this->rehash_only( $assoc_args );
 			return;
 		}
@@ -224,10 +225,10 @@ class KekRotateCommand {
 	 * @param array<string, mixed> $assoc_args WP-CLI named arguments.
 	 */
 	private function rehash_only( array $assoc_args ): void {
-		if ( \WP_CLI\Utils::get_flag_value( $assoc_args, 'dry-run', false )
-			|| \WP_CLI\Utils::get_flag_value( $assoc_args, 'generate', false )
-			|| \WP_CLI\Utils::get_flag_value( $assoc_args, 'rehash-lookups', false )
-			|| \WP_CLI\Utils::get_flag_value( $assoc_args, 'migrate-crypto-headers', false )
+		if ( \WP_CLI\Utils\get_flag_value( $assoc_args, 'dry-run', false )
+			|| \WP_CLI\Utils\get_flag_value( $assoc_args, 'generate', false )
+			|| \WP_CLI\Utils\get_flag_value( $assoc_args, 'rehash-lookups', false )
+			|| \WP_CLI\Utils\get_flag_value( $assoc_args, 'migrate-crypto-headers', false )
 		) {
 			\WP_CLI::error( '--rehash-only cannot be combined with rotation, migration, dry-run, or key generation flags.' );
 		}
@@ -264,7 +265,7 @@ class KekRotateCommand {
 	 */
 	private function migrate_crypto_headers( array $assoc_args ): void {
 		$baseline   = (string) ( $assoc_args['baseline-fingerprint'] ?? '' );
-		$confirmed  = \WP_CLI\Utils::get_flag_value( $assoc_args, 'confirm-trusted-baseline', false );
+		$confirmed  = \WP_CLI\Utils\get_flag_value( $assoc_args, 'confirm-trusted-baseline', false );
 		$batch_size = (int) ( $assoc_args['batch-size'] ?? 100 );
 
 		if ( ! $confirmed ) {
@@ -287,6 +288,11 @@ class KekRotateCommand {
 		} catch ( \RuntimeException $error ) {
 			\WP_CLI::error( $error->getMessage() );
 			return;
+		}
+
+		// The service has committed: discard cached pre-migration form headers.
+		foreach ( Form::find_all() as $form ) {
+			Form::invalidate_cache( $form->id );
 		}
 
 		if ( $result['already_complete'] ) {

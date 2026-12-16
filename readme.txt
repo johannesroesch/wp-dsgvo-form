@@ -85,6 +85,8 @@ Yes. Pages with DSGVO forms should be excluded from page caching (e.g. WP Super 
 * Fixed normal submissions being hidden from administrators with deletion permission.
 * Added an explicitly selectable, access-controlled pending-deletion metadata view with an accessible filter label.
 * Fixed release ZIPs to contain the stable wp-dsgvo-form/ directory so WordPress updates the existing installation.
+* Fixed WP-CLI flag handling to use the actual namespace-function API.
+* Invalidated cached form headers after successful or already-complete crypto-header migration, allowing authenticated legacy decryption without stale metadata.
 
 = 1.4.0 =
 * Added an irreversible processing marker that records who marked an unrestricted submission as processed and when.

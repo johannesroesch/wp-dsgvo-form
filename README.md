@@ -155,6 +155,8 @@ Nein. Das Plugin nutzt einen selbstgehosteten CAPTCHA-Service. Das Widget-Script
 - Normale Einsendungen bleiben in der Admin-Liste sichtbar, auch bei vorhandener Löschberechtigung.
 - Ausstehende Löschungen sind über einen ausdrücklich ausgewählten, berechtigungsgeprüften Metadatenfilter mit barrierefreiem Label zugänglich.
 - Release-ZIPs enthalten den festen Hauptordner `wp-dsgvo-form/`, damit WordPress die bestehende Installation aktualisiert.
+- WP-CLI-Flags verwenden die tatsächliche Namespace-Funktions-API statt einer nicht vorhandenen Utility-Klasse.
+- Nach erfolgreicher oder bereits abgeschlossener Header-Migration werden alte Formular-Header aus dem Cache entfernt; authentifizierte V0-Daten können danach ohne veraltete Metadaten entschlüsselt werden.
 - Bestehende Daten und Verschlüsselungsschlüssel bleiben unverändert; die expliziten Header-Migrationsanforderungen aus 1.4.0 gelten weiterhin.
 
 ### 1.4.0
