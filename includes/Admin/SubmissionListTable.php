@@ -52,6 +52,13 @@ class SubmissionListTable extends \WP_List_Table {
 	private ?bool $filter_is_read = null;
 
 	/**
+	 * Explicit selection of the pending-deletion metadata view.
+	 *
+	 * @var bool
+	 */
+	private bool $filter_deletion_pending = false;
+
+	/**
 	 * Access control service (SEC-AUTH-DSGVO-03).
 	 *
 	 * @var AccessControl
@@ -108,6 +115,11 @@ class SubmissionListTable extends \WP_List_Table {
 
 		if ( isset( $_GET['is_read'] ) && '' !== $_GET['is_read'] ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended
 			$this->filter_is_read = (bool) absint( $_GET['is_read'] ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		}
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only list filter; capability is rechecked in prepare_items().
+		if ( isset( $_GET['deletion_pending'] ) && is_string( $_GET['deletion_pending'] ) ) {
+			$this->filter_deletion_pending = '1' === sanitize_key( wp_unslash( $_GET['deletion_pending'] ) ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only list filter.
 		}
 	}
 
@@ -371,6 +383,18 @@ class SubmissionListTable extends \WP_List_Table {
 				</option>
 			</select>
 
+			<?php if ( current_user_can( 'dsgvo_form_delete_submissions' ) ) : ?>
+				<label for="filter-by-deletion" class="screen-reader-text"><?php esc_html_e( 'Löschstatus', 'wp-dsgvo-form' ); ?></label>
+				<select name="deletion_pending" id="filter-by-deletion">
+					<option value="" <?php selected( $this->filter_deletion_pending, false ); ?>>
+						<?php esc_html_e( 'Normale Einsendungen', 'wp-dsgvo-form' ); ?>
+					</option>
+					<option value="1" <?php selected( $this->filter_deletion_pending, true ); ?>>
+						<?php esc_html_e( 'Löschung ausstehend', 'wp-dsgvo-form' ); ?>
+					</option>
+				</select>
+			<?php endif; ?>
+
 			<?php submit_button( __( 'Filtern', 'wp-dsgvo-form' ), '', 'filter_action', false ); ?>
 		</div>
 		<?php
@@ -392,7 +416,8 @@ class SubmissionListTable extends \WP_List_Table {
 
 		$current_page = $this->get_pagenum();
 		$user_id      = get_current_user_id();
-		$include_pending = current_user_can( 'dsgvo_form_delete_submissions' );
+		// The model's pending mode selects only pending rows, not normal + pending.
+		$include_pending = $this->filter_deletion_pending && current_user_can( 'dsgvo_form_delete_submissions' );
 
 		if ( $this->filter_form_id > 0 ) {
 			// SEC-AUTH-DSGVO-03: Verify access to filtered form.

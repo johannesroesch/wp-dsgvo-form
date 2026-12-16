@@ -80,7 +80,7 @@ class SubmissionListTableTest extends TestCase {
 	/**
 	 * Creates a SubmissionListTable instance with necessary WP function mocks.
 	 */
-	private function create_table(): SubmissionListTable {
+	private function create_table( bool $pending_view = false ): SubmissionListTable {
 		// Constructor calls absint() for filter_form_id.
 		Functions\when( 'absint' )->alias( function ( $val ) {
 			return abs( (int) $val );
@@ -88,11 +88,19 @@ class SubmissionListTableTest extends TestCase {
 
 		$_GET['form_id'] = '0';
 
-		return new class( $this->deleter, $this->audit_logger ) extends SubmissionListTable {
+		$table = new class( $this->deleter, $this->audit_logger ) extends SubmissionListTable {
 			protected function row_actions( $actions, $always_visible = false ) {
 				return empty( $actions ) ? '' : '<div class="row-actions">' . implode( ' | ', $actions ) . '</div>';
 			}
 		};
+
+		if ( $pending_view ) {
+			$filter = new \ReflectionProperty( SubmissionListTable::class, 'filter_deletion_pending' );
+			$filter->setAccessible( true );
+			$filter->setValue( $table, true );
+		}
+
+		return $table;
 	}
 
 	/**
@@ -102,6 +110,120 @@ class SubmissionListTableTest extends TestCase {
 		$method = new \ReflectionMethod( SubmissionListTable::class, 'process_bulk_action' );
 		$method->setAccessible( true );
 		$method->invoke( $table );
+	}
+
+	public function test_pending_filter_requires_an_explicit_sanitized_scalar(): void {
+		$_GET['deletion_pending'] = '1';
+		Functions\expect( 'wp_unslash' )->once()->with( '1' )->andReturn( '1' );
+		Functions\expect( 'sanitize_key' )->once()->with( '1' )->andReturn( '1' );
+
+		$table  = $this->create_table();
+		$filter = new \ReflectionProperty( SubmissionListTable::class, 'filter_deletion_pending' );
+		$this->assertTrue( $filter->getValue( $table ) );
+	}
+
+	public function test_pending_filter_rejects_array_input_before_sanitization(): void {
+		$_GET['deletion_pending'] = array( '1' );
+		Functions\expect( 'wp_unslash' )->never();
+		Functions\expect( 'sanitize_key' )->never();
+
+		$table  = $this->create_table();
+		$filter = new \ReflectionProperty( SubmissionListTable::class, 'filter_deletion_pending' );
+		$this->assertFalse( $filter->getValue( $table ) );
+	}
+
+	/**
+	 * @dataProvider normal_list_modes
+	 */
+	public function test_normal_list_is_not_replaced_by_pending_only_mode( bool $pending_view, bool $can_delete ): void {
+		$table  = $this->create_table( $pending_view );
+		$filter = new \ReflectionProperty( SubmissionListTable::class, 'filter_form_id' );
+		$filter->setValue( $table, 10 );
+		Functions\when( 'user_can' )->justReturn( true );
+		Functions\when( 'current_user_can' )->justReturn( $can_delete );
+		Functions\when( 'get_current_user_id' )->justReturn( 7 );
+		$this->wpdb->shouldReceive( 'prepare' )->twice()->andReturnUsing( static fn ( string $sql, ...$args ): string => $sql );
+		$this->wpdb->shouldReceive( 'get_var' )->once()->andReturnUsing(
+			function ( string $sql ): string {
+				$this->assertStringContainsString( 's.deletion_pending = %d AND f.deletion_pending = %d', $sql );
+				$this->assertStringNotContainsString( '(s.deletion_pending = %d OR', $sql );
+				return '1';
+			}
+		);
+		$this->wpdb->shouldReceive( 'get_results' )->once()->andReturnUsing(
+			function ( string $sql ): array {
+				$this->assertStringContainsString( 's.submitted_at', $sql );
+				$this->assertStringContainsString( 's.deletion_pending = %d AND f.deletion_pending = %d', $sql );
+				$this->assertStringNotContainsString( '(s.deletion_pending = %d OR', $sql );
+				$this->assertStringNotContainsString( 'encrypted_data', $sql );
+				return array( array( 'id' => '42', 'form_id' => '10', 'is_restricted' => '0', 'deletion_pending' => '0', 'form_deletion_pending' => '0' ) );
+			}
+		);
+
+		$table->prepare_items();
+		$this->assertCount( 1, $table->items );
+		$this->assertSame( 42, $table->items[0]->id );
+		$this->assertFalse( $table->items[0]->deletion_pending );
+	}
+
+	public static function normal_list_modes(): array {
+		return array(
+			'administrator default' => array( false, true ),
+			'pending request without deletion permission' => array( true, false ),
+		);
+	}
+
+	/**
+	 * @dataProvider pending_filter_display_modes
+	 */
+	public function test_pending_filter_has_a_label_and_requires_deletion_permission( bool $pending_view, bool $can_delete ): void {
+		$table = $this->create_table( $pending_view );
+		$forms = new \ReflectionProperty( SubmissionListTable::class, 'cached_forms' );
+		$forms->setValue( $table, array() );
+		Functions\when( 'current_user_can' )->justReturn( $can_delete );
+		Functions\when( 'esc_html_e' )->alias(
+			static function ( string $text, string $domain ): void {
+				echo htmlspecialchars( $text, ENT_QUOTES, 'UTF-8' );
+			}
+		);
+		Functions\when( 'selected' )->alias(
+			static function ( $selected, $current = true, bool $display = true ): string {
+				$result = (string) $selected === (string) $current ? " selected='selected'" : '';
+				if ( $display ) {
+					echo $result;
+				}
+				return $result;
+			}
+		);
+		Functions\when( 'submit_button' )->justReturn( null );
+
+		$render = new \ReflectionMethod( SubmissionListTable::class, 'extra_tablenav' );
+		ob_start();
+		try {
+			$render->invoke( $table, 'top' );
+			$output = (string) ob_get_contents();
+		} finally {
+			ob_end_clean();
+		}
+
+		if ( ! $can_delete ) {
+			$this->assertStringNotContainsString( 'name="deletion_pending"', $output );
+			return;
+		}
+		$this->assertStringContainsString( '<label for="filter-by-deletion" class="screen-reader-text">Löschstatus</label>', $output );
+		$this->assertStringContainsString( '<select name="deletion_pending" id="filter-by-deletion">', $output );
+		$this->assertStringContainsString( 'Normale Einsendungen', $output );
+		$this->assertStringContainsString( 'Löschung ausstehend', $output );
+		$selected_value = $pending_view ? '1' : '';
+		$this->assertMatchesRegularExpression( '/<option value="' . $selected_value . '"\s+selected=[\'"]selected[\'"]>/', $output );
+	}
+
+	public static function pending_filter_display_modes(): array {
+		return array(
+			'normal view' => array( false, true ),
+			'pending view' => array( true, true ),
+			'no deletion permission' => array( true, false ),
+		);
 	}
 
 	/**
@@ -278,7 +400,7 @@ class SubmissionListTableTest extends TestCase {
 	 * The filtered admin list queries pending metadata only; encrypted payload columns are never selected.
 	 */
 	public function test_filtered_admin_pending_list_uses_metadata_only_queries(): void {
-		$table = $this->create_table();
+		$table = $this->create_table( true );
 		$filter = new \ReflectionProperty( SubmissionListTable::class, 'filter_form_id' );
 		$filter->setAccessible( true );
 		$filter->setValue( $table, 10 );
@@ -327,7 +449,7 @@ class SubmissionListTableTest extends TestCase {
 	 * The all-forms admin path also uses pending-aware metadata-only list and count queries.
 	 */
 	public function test_all_forms_admin_pending_list_uses_metadata_only_queries(): void {
-		$table = $this->create_table();
+		$table = $this->create_table( true );
 		$_REQUEST = array();
 		Functions\when( 'user_can' )->justReturn( true );
 		Functions\when( 'current_user_can' )->justReturn( true );
