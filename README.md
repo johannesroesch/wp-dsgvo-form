@@ -5,9 +5,9 @@ DSGVO-konformes Formular-Plugin für WordPress mit AES-256-GCM-Verschlüsselung 
 ![WordPress](https://img.shields.io/badge/WordPress-6.8%2B-blue)
 ![PHP](https://img.shields.io/badge/PHP-8.1%2B-purple)
 ![License](https://img.shields.io/badge/License-GPLv2-green)
-![Version](https://img.shields.io/badge/Version-1.4.0-orange)
+![Version](https://img.shields.io/badge/Version-1.4.1-orange)
 
-> Plugin-Version: 1.4.0 · Release-Details: [readme.txt](readme.txt).
+> Plugin-Version: 1.4.1 · Release-Details: [readme.txt](readme.txt).
 
 ## Überblick
 
@@ -149,6 +149,13 @@ Das Plugin unterstützt die Rechtsgrundlagen "Einwilligung" (Art. 6 Abs. 1 lit. 
 Nein. Das Plugin nutzt einen selbstgehosteten CAPTCHA-Service. Das Widget-Script wird lokal gebündelt — kein externer Script-Load, keine IP-Übertragung beim Seitenaufruf.
 
 ## Changelog
+
+### 1.4.1
+
+- Normale Einsendungen bleiben in der Admin-Liste sichtbar, auch bei vorhandener Löschberechtigung.
+- Ausstehende Löschungen sind über einen ausdrücklich ausgewählten, berechtigungsgeprüften Metadatenfilter mit barrierefreiem Label zugänglich.
+- Release-ZIPs enthalten den festen Hauptordner `wp-dsgvo-form/`, damit WordPress die bestehende Installation aktualisiert.
+- Bestehende Daten und Verschlüsselungsschlüssel bleiben unverändert; die expliziten Header-Migrationsanforderungen aus 1.4.0 gelten weiterhin.
 
 ### 1.4.0
 
