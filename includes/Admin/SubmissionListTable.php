@@ -384,6 +384,7 @@ class SubmissionListTable extends \WP_List_Table {
 			</select>
 
 			<?php if ( current_user_can( 'dsgvo_form_delete_submissions' ) ) : ?>
+				<label for="filter-by-deletion" class="screen-reader-text"><?php esc_html_e( 'Löschstatus', 'wp-dsgvo-form' ); ?></label>
 				<select name="deletion_pending" id="filter-by-deletion">
 					<option value="" <?php selected( $this->filter_deletion_pending, false ); ?>>
 						<?php esc_html_e( 'Normale Einsendungen', 'wp-dsgvo-form' ); ?>
