@@ -30,24 +30,6 @@ namespace WP_CLI\Utils {
 	}
 }
 
-namespace WP_CLI {
-	if ( ! class_exists( 'WP_CLI\\Utils' ) ) {
-		/** Static utility API used by WP-CLI command implementations. */
-		class Utils {
-			public static function get_flag_value( array $assoc_args, string $flag, $default = false ) {
-				return array_key_exists( $flag, $assoc_args ) ? $assoc_args[ $flag ] : $default;
-			}
-
-			public static function make_progress_bar( string $message, int $count ): object {
-				return new class {
-					public function tick( int $n = 1 ): void {}
-					public function finish(): void {}
-				};
-			}
-		}
-	}
-}
-
 namespace {
 	if ( ! class_exists( 'WP_CLI' ) ) {
 		/**
@@ -100,6 +82,9 @@ namespace {
 namespace WpDsgvoForm\Tests\Unit\Cli {
 
 	use PHPUnit\Framework\Attributes\CoversClass;
+	use PHPUnit\Framework\Attributes\DataProvider;
+	use PHPUnit\Framework\Attributes\PreserveGlobalState;
+	use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 	use WpDsgvoForm\Cli\KekRotateCommand;
 	use WpDsgvoForm\Encryption\KekRotation;
 	use WpDsgvoForm\Tests\TestCase;
@@ -147,6 +132,66 @@ namespace WpDsgvoForm\Tests\Unit\Cli {
 		// ──────────────────────────────────────────────────
 		// Argument validation
 		// ──────────────────────────────────────────────────
+
+		public function test_wp_cli_utils_is_a_function_namespace_not_a_class(): void {
+			$this->assertTrue( function_exists( '\\WP_CLI\\Utils\\get_flag_value' ) );
+			$this->assertFalse( class_exists( '\\WP_CLI\\Utils', false ) );
+		}
+
+		public function test_rehash_only_rejects_invalid_batch_size_before_key_operations(): void {
+			$this->expectException( \RuntimeException::class );
+			$this->expectExceptionMessage( '--batch-size must be from 1 through 500.' );
+
+			( $this->command )( array(), array( 'rehash-only' => true, 'batch-size' => 0 ) );
+		}
+
+		#[DataProvider('completed_header_migration_modes')]
+		#[RunInSeparateProcess]
+		#[PreserveGlobalState(false)]
+		public function test_completed_header_migration_invalidates_cached_forms( bool $already_complete ): void {
+			$baseline = str_repeat( 'a', 64 );
+			$migration = \Mockery::mock( 'overload:WpDsgvoForm\\Encryption\\CryptoHeaderMigrationService' );
+			$migration->shouldReceive( 'seal_existing_rows' )->once()->with( $baseline, 100 )->andReturn(
+				array( 'already_complete' => $already_complete, 'forms' => 1, 'submissions' => 1, 'files' => 0 )
+			);
+			$forms = \Mockery::mock( 'alias:WpDsgvoForm\\Models\\Form' );
+			$forms->shouldReceive( 'find_all' )->once()->andReturn( array( (object) array( 'id' => 42 ) ) );
+			$forms->shouldReceive( 'invalidate_cache' )->once()->with( 42 );
+
+			( $this->command )( array(), array(
+				'migrate-crypto-headers' => true,
+				'baseline-fingerprint' => $baseline,
+				'confirm-trusted-baseline' => true,
+			) );
+
+			$this->assertSame(
+				array( $already_complete ? 'Crypto headers are already sealed for this trusted baseline.' : 'Crypto-header MAC migration completed.' ),
+				\WP_CLI::$success_messages
+			);
+			$this->assertContains( 'Rows sealed: 1 forms, 1 submissions, 0 files.', \WP_CLI::$log_messages );
+		}
+
+		public static function completed_header_migration_modes(): array {
+			return array( 'new migration' => array( false ), 'already complete' => array( true ) );
+		}
+
+		#[RunInSeparateProcess]
+		#[PreserveGlobalState(false)]
+		public function test_failed_header_migration_does_not_invalidate_form_cache(): void {
+			$migration = \Mockery::mock( 'overload:WpDsgvoForm\\Encryption\\CryptoHeaderMigrationService' );
+			$migration->shouldReceive( 'seal_existing_rows' )->once()->andThrow( new \RuntimeException( 'Controlled migration failure' ) );
+			$forms = \Mockery::mock( 'alias:WpDsgvoForm\\Models\\Form' );
+			$forms->shouldNotReceive( 'find_all' );
+			$forms->shouldNotReceive( 'invalidate_cache' );
+			$this->expectException( \RuntimeException::class );
+			$this->expectExceptionMessage( 'Controlled migration failure' );
+
+			( $this->command )( array(), array(
+				'migrate-crypto-headers' => true,
+				'baseline-fingerprint' => str_repeat( 'a', 64 ),
+				'confirm-trusted-baseline' => true,
+			) );
+		}
 
 		/**
 		 * @test
