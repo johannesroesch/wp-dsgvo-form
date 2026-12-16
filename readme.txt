@@ -4,7 +4,7 @@ Tags: gdpr, contact form, encryption, privacy
 Requires at least: 6.8
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 1.4.0
+Stable tag: 1.4.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -81,6 +81,11 @@ Yes. Pages with DSGVO forms should be excluded from page caching (e.g. WP Super 
 
 == Changelog ==
 
+= 1.4.1 =
+* Fixed normal submissions being hidden from administrators with deletion permission.
+* Added an explicitly selectable, access-controlled pending-deletion metadata view with an accessible filter label.
+* Fixed release ZIPs to contain the stable wp-dsgvo-form/ directory so WordPress updates the existing installation.
+
 = 1.4.0 =
 * Added an irreversible processing marker that records who marked an unrestricted submission as processed and when.
 * Prioritized the processed status in admin and recipient lists while keeping restricted status separate.
@@ -116,6 +121,9 @@ Yes. Pages with DSGVO forms should be excluded from page caching (e.g. WP Super 
 * Form builder, Gutenberg block, recipient login
 
 == Upgrade Notice ==
+
+= 1.4.1 =
+Hotfix for the admin submission list and installation ZIP structure. Preserve existing data and encryption keys. No automatic crypto-header migration is performed; upgrades from 1.3.0 or earlier must also follow the 1.4.0 upgrade instructions below.
 
 = 1.4.0 =
 Requires WordPress 6.8 or later. Update WordPress before upgrading the plugin.
