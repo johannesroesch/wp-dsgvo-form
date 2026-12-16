@@ -80,7 +80,7 @@ class SubmissionListTableTest extends TestCase {
 	/**
 	 * Creates a SubmissionListTable instance with necessary WP function mocks.
 	 */
-	private function create_table(): SubmissionListTable {
+	private function create_table( bool $pending_view = false ): SubmissionListTable {
 		// Constructor calls absint() for filter_form_id.
 		Functions\when( 'absint' )->alias( function ( $val ) {
 			return abs( (int) $val );
@@ -88,11 +88,19 @@ class SubmissionListTableTest extends TestCase {
 
 		$_GET['form_id'] = '0';
 
-		return new class( $this->deleter, $this->audit_logger ) extends SubmissionListTable {
+		$table = new class( $this->deleter, $this->audit_logger ) extends SubmissionListTable {
 			protected function row_actions( $actions, $always_visible = false ) {
 				return empty( $actions ) ? '' : '<div class="row-actions">' . implode( ' | ', $actions ) . '</div>';
 			}
 		};
+
+		if ( $pending_view ) {
+			$filter = new \ReflectionProperty( SubmissionListTable::class, 'filter_deletion_pending' );
+			$filter->setAccessible( true );
+			$filter->setValue( $table, true );
+		}
+
+		return $table;
 	}
 
 	/**
@@ -278,7 +286,7 @@ class SubmissionListTableTest extends TestCase {
 	 * The filtered admin list queries pending metadata only; encrypted payload columns are never selected.
 	 */
 	public function test_filtered_admin_pending_list_uses_metadata_only_queries(): void {
-		$table = $this->create_table();
+		$table = $this->create_table( true );
 		$filter = new \ReflectionProperty( SubmissionListTable::class, 'filter_form_id' );
 		$filter->setAccessible( true );
 		$filter->setValue( $table, 10 );
@@ -327,7 +335,7 @@ class SubmissionListTableTest extends TestCase {
 	 * The all-forms admin path also uses pending-aware metadata-only list and count queries.
 	 */
 	public function test_all_forms_admin_pending_list_uses_metadata_only_queries(): void {
-		$table = $this->create_table();
+		$table = $this->create_table( true );
 		$_REQUEST = array();
 		Functions\when( 'user_can' )->justReturn( true );
 		Functions\when( 'current_user_can' )->justReturn( true );
